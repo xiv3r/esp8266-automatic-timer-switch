@@ -18,19 +18,17 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include <math.h>
-#include <ctype.h>
-#include <PubSubClient.h>
-#include <WiFiClientSecureBearSSL.h>
 
 // =============================================================================
 //  64-bit epoch helpers
 // =============================================================================
+struct MqttSettings; 
 typedef int64_t epoch64_t;
 static const epoch64_t EPOCH64_MIN_VALID = 1000000000LL;
 static const epoch64_t EPOCH64_APP_MIN   = 1577836800LL;
-static const epoch64_t EPOCH64_APP_MAX   = 4102444799LL;
+static const epoch64_t EPOCH64_APP_MAX   = 8204544000LL;
 static const epoch64_t EPOCH64_RTC_MIN   = 1700000000LL;
-static const epoch64_t EPOCH64_NTP_MAX   = 4102444800LL;
+static const epoch64_t EPOCH64_NTP_MAX   = 8204544000LL;
 static inline bool epoch64IsValid(epoch64_t v) {
     return (v >= EPOCH64_MIN_VALID && v <= EPOCH64_APP_MAX);
 }
@@ -100,8 +98,8 @@ static inline bool epoch64ToTmUtc(epoch64_t epoch, struct tm64* out) {
 static const unsigned long NTP_RETRY_INTERVAL   =   30000UL;
 static const unsigned long WIFI_CHECK_INTERVAL  =    5000UL;
 static const unsigned long WIFI_CONNECT_TIMEOUT =   15000UL;
-static const unsigned long CONFIG_SAVE_MIN_INTERVAL = 30000UL;
-static const unsigned long CONFIG_SAVE_INTERVAL =  300000UL;
+static const unsigned long CONFIG_SAVE_MIN_INTERVAL =  5000UL;
+static const unsigned long CONFIG_SAVE_INTERVAL =   30000UL;
 static const unsigned long MAX_DRIFT_CALIBRATION_INTERVAL = 2592000000UL;
 static const unsigned long PROACTIVE_MAINTENANCE_INTERVAL = 60000UL;
 static const unsigned long GENTLE_NETWORK_HEAL_INTERVAL = 30000UL;
@@ -146,6 +144,7 @@ bool factoryResetInProgress = false;
 uint8_t factoryResetLEDStep = 0;
 unsigned long lastFactoryResetBlink = 0;
 bool          buttonHeld = false;
+bool          factoryResetJustCompleted = false;
 
 // =============================================================================
 //  Non-blocking state machine enums
@@ -205,13 +204,14 @@ const byte       DNS_PORT = 53;
 // =============================================================================
 WiFiUDP   ntpUDP;
 bool      webServerHandlersRegistered = false;
-NTPClient timeClient(ntpUDP, NTP_SERVERS[0], 28800, 3600000UL);
+NTPClient timeClient(ntpUDP, NTP_SERVERS[0], 0, 3600000UL);
 
 // =============================================================================
 //  DS3231 RTC
 // =============================================================================
 RTC_DS3231 rtc;
 bool ds3231Present = false;
+bool ds3231NeedsSet = false;
 unsigned long lastDS3231Sync = 0;
 epoch64_t lastDS3231SyncEpoch = 0;
 
@@ -304,13 +304,20 @@ PinConfig    pinConfig;
 RelayConfig  relayConfigs[MAX_RELAYS];
 epoch64_t     internalEpoch            = 0;
 unsigned long internalMillisAtLastSync = 0;
+uint64_t      internalSyncUptime64     = 0;
 float         driftCompensation        = 1.0f;
 bool          rtcInitialized           = false;
+bool          rtcFromFlashOnly         = false;
+bool          lastNtpSyncAccepted      = false;
+epoch64_t     pendingNtpJumpEpoch      = 0;
 uint8_t       ntpServerIndex  = 0;
 uint8_t       ntpFailCount    = 0;
 unsigned long lastNTPSync     = 0;
 unsigned long lastNTPAttempt  = 0;
-epoch64_t     lastNTPSyncEpoch = 0;    
+epoch64_t     lastNTPSyncEpoch = 0;
+uint64_t      lastNTPSyncUptime64     = 0;
+uint64_t      lastBrowserSyncUptime64 = 0;
+uint64_t      lastDS3231SyncUptime64  = 0;
 bool          wifiConnected         = false;
 bool          mdnsStarted           = false;
 unsigned long lastWiFiCheck         = 0;
@@ -331,6 +338,9 @@ volatile int  scanResultCount = -1;
 unsigned long scanStartTime   = 0;
 static const unsigned long SCAN_TIMEOUT_MS = 30000UL;
 bool          configDirty    = false;
+bool          sysConfigDirty = false;
+bool          relayConfigDirty = false;
+bool          scanEnabledStaTemp = false;
 unsigned long configDirtySince = 0;
 unsigned long lastConfigSave = 0;
 unsigned long lastLedToggle = 0;
@@ -359,6 +369,9 @@ bool pendingAPRestart = false;
 unsigned long pendingAPRestartAt = 0;
 bool pendingStationDisable = false;
 unsigned long pendingStationDisableAt = 0;
+bool pendingStationEnable = false;
+unsigned long pendingStationEnableAt = 0;
+bool wifiStationApplied = false;
 bool wifiStationEnabled = true;
 
 // =============================================================================
@@ -422,14 +435,107 @@ inline void appendJsonEscaped(String& out, const char* s) {
         else { out += (char)c; }
     }
 }
+bool saveToFileAtomic(const char* path, const void* data, size_t size);
+static uint32_t calcCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFUL;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (uint8_t b = 0; b < 8; b++) {
+            crc = (crc & 1UL) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+static void stampSysConfigCrc(SystemConfig& cfg) {
+    cfg.reserved[17] = 0xC3;
+    cfg.reserved[18] = 0;
+    cfg.reserved[19] = 0;
+    cfg.reserved[20] = 0;
+    cfg.reserved[21] = 0;
+    uint32_t crc = calcCrc32((const uint8_t*)&cfg, sizeof(SystemConfig));
+    cfg.reserved[18] = (uint8_t)(crc & 0xFFU);
+    cfg.reserved[19] = (uint8_t)((crc >> 8) & 0xFFU);
+    cfg.reserved[20] = (uint8_t)((crc >> 16) & 0xFFU);
+    cfg.reserved[21] = (uint8_t)((crc >> 24) & 0xFFU);
+}
+static bool verifySysConfigCrc(const SystemConfig& cfg) {
+    if (cfg.reserved[17] != 0xC3) return true;
+    SystemConfig tmp = cfg;
+    uint32_t stored = (uint32_t)tmp.reserved[18]
+                    | ((uint32_t)tmp.reserved[19] << 8)
+                    | ((uint32_t)tmp.reserved[20] << 16)
+                    | ((uint32_t)tmp.reserved[21] << 24);
+    tmp.reserved[18] = 0;
+    tmp.reserved[19] = 0;
+    tmp.reserved[20] = 0;
+    tmp.reserved[21] = 0;
+    return calcCrc32((const uint8_t*)&tmp, sizeof(SystemConfig)) == stored;
+}
+static void ensureSysConfigStrings(SystemConfig& cfg) {
+    cfg.sta_ssid[sizeof(cfg.sta_ssid) - 1] = '\0';
+    cfg.sta_password[sizeof(cfg.sta_password) - 1] = '\0';
+    cfg.ap_ssid[sizeof(cfg.ap_ssid) - 1] = '\0';
+    cfg.ap_password[sizeof(cfg.ap_password) - 1] = '\0';
+    cfg.ntp_server[sizeof(cfg.ntp_server) - 1] = '\0';
+    cfg.hostname[sizeof(cfg.hostname) - 1] = '\0';
+    if (cfg.ap_ssid[0] == '\0') strcpy(cfg.ap_ssid, "ESP8266_6CH_Timer_Switch");
+    if (cfg.ntp_server[0] == '\0') strcpy(cfg.ntp_server, "time.google.com");
+    if (cfg.hostname[0] == '\0') strcpy(cfg.hostname, "esp8266relay");
+}
+static bool sanitizeRelayName(const char* raw, char out[16]) {
+    if (!raw || raw[0] == '\0') return false;
+    char filtered[16];
+    size_t j = 0;
+    for (size_t i = 0; raw[i] != '\0' && j < 15; i++) {
+        uint8_t ch = (uint8_t)raw[i];
+        if (ch < 0x20U || ch == 0x7FU) continue;
+        filtered[j++] = (char)ch;
+    }
+    while (j > 0 && ((uint8_t)filtered[j - 1] & 0xC0U) == 0x80U) {
+        size_t p = j - 1;
+        while (p > 0 && ((uint8_t)filtered[p] & 0xC0U) == 0x80U) p--;
+        uint8_t lead = (uint8_t)filtered[p];
+        size_t need = 1;
+        if ((lead & 0xE0U) == 0xC0U) need = 2;
+        else if ((lead & 0xF0U) == 0xE0U) need = 3;
+        else if ((lead & 0xF8U) == 0xF0U) need = 4;
+        if (j - p == need) break;
+        j = p;
+    }
+    if (j > 0 && ((uint8_t)filtered[j - 1] & 0xC0U) == 0xC0U) {
+        j--;
+    }
+    filtered[j] = '\0';
+    bool hasContent = false;
+    for (size_t k = 0; k < j; k++) {
+        if (filtered[k] != ' ') { hasContent = true; break; }
+    }
+    if (!hasContent) return false;
+    memcpy(out, filtered, j + 1);
+    return true;
+}
+static bool saveSysConfigAtomic() {
+    stampSysConfigCrc(sysConfig);
+    return saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
+}
+static void markSysConfigDirty() {
+    if (!configDirty) configDirtySince = millis();
+    sysConfigDirty = true;
+    configDirty = true;
+}
+static void markRelayConfigDirty() {
+    if (!configDirty) configDirtySince = millis();
+    relayConfigDirty = true;
+    configDirty = true;
+}
 inline bool checkApiRateLimit() {
     unsigned long now = millis();
-    if (now - apiLimiter.windowStart > RATE_LIMIT_WINDOW) {
+    if (elapsedSince(apiLimiter.windowStart) >= RATE_LIMIT_WINDOW) {
         apiLimiter.windowStart = now;
         apiLimiter.requestCount = 1;
         return true;
-    }    
-    apiLimiter.requestCount++;
+    }
+    if (apiLimiter.requestCount < 255) apiLimiter.requestCount++;
     if (apiLimiter.requestCount > API_RATE_LIMIT) {
         return false;
     }
@@ -437,12 +543,12 @@ inline bool checkApiRateLimit() {
 }
 inline bool checkPageRateLimit() {
     unsigned long now = millis();
-    if (now - pageLimiter.windowStart > RATE_LIMIT_WINDOW) {
+    if (elapsedSince(pageLimiter.windowStart) >= RATE_LIMIT_WINDOW) {
         pageLimiter.windowStart = now;
         pageLimiter.requestCount = 1;
         return true;
-    }    
-    pageLimiter.requestCount++;
+    }
+    if (pageLimiter.requestCount < 255) pageLimiter.requestCount++;
     if (pageLimiter.requestCount > API_RATE_LIMIT * 2) {
         return false;
     }
@@ -450,7 +556,7 @@ inline bool checkPageRateLimit() {
 }
 inline bool checkFlashWriteRate() {
     unsigned long now = millis();
-    if (now - flashWriteHourStart >= 3600000UL) {
+    if (elapsedSince(flashWriteHourStart) >= 3600000UL) {
         flashWriteCounter = 0;
         flashWriteHourStart = now;
     }
@@ -471,9 +577,9 @@ void saveRTCState();
 void loadConfiguration();
 void saveConfiguration();
 void loadExtConfig();
-void saveExtConfig();
+bool saveExtConfig();
 void loadPinConfig();
-void savePinConfig();
+bool savePinConfig();
 void initDefaults();
 void updateRelayPins();
 void processRelaySchedules();
@@ -485,11 +591,11 @@ void processNTPState();
 void beginWiFiConnect();
 void startMDNS();
 void updateStatusLED();
-void loadFromFile(const char* path, void* data, size_t size);
+bool loadFromFile(const char* path, void* data, size_t size);
 bool saveToFileAtomic(const char* path, const void* data, size_t size);
 void markConfigDirty();
 void flushConfigIfNeeded();
-void checkConnectionRateLimit();
+bool checkConnectionRateLimit();
 void performHeapCleanup();
 void performDeepHeal();
 void performSelfCheck();
@@ -630,7 +736,8 @@ input[type=time]:focus{outline:none;border-color:#1565C0;box-shadow:0 0 0 3px rg
 .fcrd{max-width:600px}
 .fg{margin-bottom:14px}
 .fg label{display:block;font-size:11px;font-weight:700;color:#607D8B;margin-bottom:5px;text-transform:uppercase;letter-spacing:.4px}
-.fg input,.fg select{width:100%;padding:9px 12px;border:1px solid #CFD8DC;border-radius:7px;font-size:14px;background:#FAFAFA}
+.fg input:not([type=checkbox]),.fg select{width:100%;padding:9px 12px;border:1px solid #CFD8DC;border-radius:7px;font-size:14px;background:#FAFAFA}
+.fg input[type=checkbox]{width:auto;margin-right:6px;vertical-align:middle}
 .fg input:focus,.fg select:focus{outline:none;border-color:#1565C0;box-shadow:0 0 0 3px rgba(21,101,192,.15);background:#fff}
 .fg small{display:block;margin-top:4px;font-size:11px;color:#90A4AE}
 .input-row{display:flex;gap:8px}
@@ -666,6 +773,189 @@ hr{border:none;border-top:1px solid #ECEFF1;margin:14px 0}
 .rtc-temp{font-size:12px;color:#607D8B}
 @media(max-width:500px){.grid{grid-template-columns:1fr}.ibar{grid-template-columns:1fr}.input-row{flex-direction:column}.day{width:34px;height:34px;font-size:10px}.mday{width:30px;height:30px;font-size:9px}.month{width:40px;height:34px;font-size:9px}.sys-action,.bntp-action{min-width:0;flex:1 1 0;padding:9px 6px;font-size:12px}.hdr-r{font-size:10px;gap:3px}}
 )css";
+
+#include <PubSubClient.h>
+#define MQTT_CONFIG_FILE "/mqtt.json"
+struct MqttSettings {
+  bool enabled;
+  char host[64], user[64], password[64], base[80];
+  uint16_t port;
+};
+MqttSettings mqttCfg = {};
+WiFiClient mqttTransport;
+PubSubClient mqttClient(mqttTransport);
+unsigned long mqttLastAttempt = 0, mqttLastStatus = 0;
+bool mqttAttempted = false, mqttForceStatus = true;
+String mqttLastState[MAX_RELAYS];
+
+bool mqttValidBase(const char *s) {
+  size_t n = strlen(s);
+  if (!n || n > 70 || s[0] == '/' || s[n-1] == '/') return false;
+  for (size_t i=0;i<n;i++) {
+    char c=s[i];
+    if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='/'||c=='_'||c=='-')) return false;
+    if (c=='/' && i && s[i-1]=='/') return false;
+  }
+  return true;
+}
+void mqttDefaults() {
+  memset(&mqttCfg, 0, sizeof(mqttCfg));
+  mqttCfg.port=1883;
+  snprintf(mqttCfg.base,sizeof(mqttCfg.base),"esp8266/%06X",ESP.getChipId());
+}
+static bool mqttLoadPath(const char *path) {
+  File f=LittleFS.open(path,"r"); if (!f) return false;
+  StaticJsonDocument<512> d; DeserializationError err=deserializeJson(d,f); f.close();
+  if (err || !d["enabled"].is<bool>() || !d["port"].is<unsigned int>()) return false;
+  const char *host=d["host"]|"", *user=d["user"]|"", *pass=d["password"]|"", *base=d["base"]|"";
+  unsigned int port=d["port"]|0;
+  if (strlen(host)>=sizeof(mqttCfg.host)||strlen(user)>=sizeof(mqttCfg.user)||strlen(pass)>=sizeof(mqttCfg.password)||!mqttValidBase(base)||port<1||port>65535) return false;
+  mqttCfg.enabled=d["enabled"].as<bool>(); mqttCfg.port=(uint16_t)port;
+  strlcpy(mqttCfg.host,host,sizeof(mqttCfg.host)); strlcpy(mqttCfg.user,user,sizeof(mqttCfg.user));
+  strlcpy(mqttCfg.password,pass,sizeof(mqttCfg.password)); strlcpy(mqttCfg.base,base,sizeof(mqttCfg.base));
+  return true;
+}
+void mqttLoad() {
+  mqttDefaults();
+  if (LittleFS.exists(MQTT_CONFIG_FILE) && mqttLoadPath(MQTT_CONFIG_FILE)) return;
+  if (LittleFS.exists("/mqtt.bak") && mqttLoadPath("/mqtt.bak")) {
+    LittleFS.remove(MQTT_CONFIG_FILE);
+    LittleFS.rename("/mqtt.bak", MQTT_CONFIG_FILE);
+  }
+}
+static uint8_t mqttPrevNumRelays = 0;
+bool mqttSave(const MqttSettings &c) {
+  if (ESP.getFreeHeap() < MIN_HEAP_FOR_SAVE) return false;
+  if (!checkFlashWriteRate()) return false;
+  StaticJsonDocument<512> d;
+  d["enabled"]=c.enabled; d["host"]=c.host; d["port"]=c.port; d["user"]=c.user; d["password"]=c.password; d["base"]=c.base;
+  File f=LittleFS.open("/mqtt.tmp","w"); if(!f) return false;
+  size_t expected=measureJson(d), written=serializeJson(d,f); f.flush(); f.close();
+  if(written!=expected) { LittleFS.remove("/mqtt.tmp"); return false; }
+  LittleFS.remove("/mqtt.bak");
+  bool had=LittleFS.exists(MQTT_CONFIG_FILE);
+  if(had && !LittleFS.rename(MQTT_CONFIG_FILE,"/mqtt.bak")) { LittleFS.remove("/mqtt.tmp"); return false; }
+  if(!LittleFS.rename("/mqtt.tmp",MQTT_CONFIG_FILE)) { if(had) LittleFS.rename("/mqtt.bak",MQTT_CONFIG_FILE); LittleFS.remove("/mqtt.tmp"); return false; }
+  return true;
+}
+void mqttHandleGet() {
+  if (!checkApiRateLimit()) { server.send(429,"application/json","{}"); return; }
+  StaticJsonDocument<512> d; d["enabled"]=mqttCfg.enabled; d["host"]=mqttCfg.host; d["port"]=mqttCfg.port; d["user"]=mqttCfg.user; d["base"]=mqttCfg.base; d["passwordSet"]=strlen(mqttCfg.password)>0; d["connected"]=mqttClient.connected();
+  String out; serializeJson(d,out); server.send(200,"application/json",out);
+}
+void mqttHandleSave() {
+  if (!checkApiRateLimit()) {server.send(429,"text/plain","Rate limited");return;}
+  if (factoryResetInProgress || frState != FR_IDLE) {server.send(503,"text/plain","Reset in progress");return;}
+  if (!server.hasArg("plain") || server.arg("plain").length()>1024) {server.send(400,"text/plain","Invalid request");return;}
+  StaticJsonDocument<1024> d; if(deserializeJson(d,server.arg("plain"))) {server.send(400,"text/plain","Invalid JSON");return;}
+  if(!d["enabled"].is<bool>() || !d["port"].is<unsigned int>() || !d["host"].is<const char*>() || !d["user"].is<const char*>() || !d["base"].is<const char*>()) {server.send(400,"text/plain","Missing or invalid fields");return;}
+  if(d.containsKey("password") && !d["password"].isNull() && !d["password"].is<const char*>()) {server.send(400,"text/plain","Invalid password");return;}
+  if(d.containsKey("clearPassword") && !d["clearPassword"].is<bool>()) {server.send(400,"text/plain","Invalid clearPassword");return;}
+  MqttSettings c=mqttCfg;
+  const char *h=d["host"], *u=d["user"], *b=d["base"];
+  const char *p=(d.containsKey("password") && d["password"].is<const char*>()) ? d["password"].as<const char*>() : "";
+  unsigned int port=d["port"];
+  if(strlen(h)>=sizeof(c.host)||strlen(u)>=sizeof(c.user)||strlen(p)>=sizeof(c.password)||!mqttValidBase(b)||!port||port>65535||(d["enabled"].as<bool>()&&!strlen(h))) {server.send(400,"text/plain","Invalid settings");return;}
+  c.enabled=d["enabled"]; c.port=(uint16_t)port; strlcpy(c.host,h,sizeof(c.host)); strlcpy(c.user,u,sizeof(c.user)); strlcpy(c.base,b,sizeof(c.base));
+  if(d["clearPassword"] == true) c.password[0]=0; else if(strlen(p)) strlcpy(c.password,p,sizeof(c.password));
+  if(!mqttSave(c)) {server.send(500,"text/plain","Could not save settings");return;}
+  if(mqttClient.connected()) {
+    if(WiFi.status()==WL_CONNECTED) {
+      char avail[96]; snprintf(avail,sizeof(avail),"%s/availability",mqttCfg.base);
+      mqttClient.publish(avail,"offline",true);
+      mqttClient.disconnect();
+    } else {
+      mqttTransport.stop();
+    }
+  }
+  mqttCfg=c; mqttClient.setServer(mqttCfg.host,mqttCfg.port); mqttAttempted=false; mqttForceStatus=true;
+  for(int i=0;i<MAX_RELAYS;i++) mqttLastState[i]="";
+  server.send(200,"application/json","{\"success\":true}");
+}
+const char mqttPage[] PROGMEM = R"MQTT(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MQTT</title><link rel="stylesheet" href="/style.css"></head><body><header><nav><a href="/">Relays</a><a href="/wifi">WiFi</a><a href="/ntp">Time</a><a href="/ap">AP</a><a href="/pins">Pins</a><a href="/system">System</a>
+<a href="/mqtt" class="cur">MQTT</a></nav><div class="hdr-r"><span class="dot wd"></span><span class="dot nd"></span>&nbsp;<span id="day">---</span>&nbsp;<span id="date">--/--/----</span>&nbsp;<span id="clk">--:--:--</span></div></header><main><p class="ptitle">MQTT settings</p><div class="alert aw">Unencrypted MQTT and this web interface are for trusted networks only. Do not retain command messages.</div><div class="card fcrd"><form id="f"><div class="fg"><label><input type="checkbox" id="enabled"> Enable MQTT</label></div><div class="fg"><label>Broker hostname or IP</label><input id="host" maxlength="63"></div><div class="fg"><label>Port</label><input id="port" type="number" min="1" max="65535" required></div><div class="fg"><label>Username</label><input id="user" maxlength="63" autocomplete="off"></div><div class="fg"><label>Password (leave blank to keep)</label><input id="password" type="password" maxlength="63" autocomplete="new-password"><small id="pwHint"></small><label style="margin-top:6px"><input type="checkbox" id="clearPassword"> Clear saved password</label></div><div class="fg"><label>Base topic</label><input id="base" maxlength="70" required><small>Letters, digits, slash, underscore and hyphen only. Use a unique base per device.</small></div><button type="submit" class="btn bsave">&#x1F4BE; Save</button><p id="status" style="margin-top:10px;font-size:13px"></p></form></div><p style="margin-top:10px;font-size:12px;color:#607D8B">Commands: base/relay/1/set with ON, OFF or AUTO. See the accompanying README.</p></main><script>
+function tick(){fetch('/api/time').then(r=>r.json()).then(d=>{document.getElementById('clk').textContent=d.time||'--:--:--';var _de=document.getElementById('day');if(_de)_de.textContent=d.day||'---';var _dte=document.getElementById('date');if(_dte)_dte.textContent=d.date||'--/--/----';const w=document.querySelector('.wd'),n=document.querySelector('.nd');if(w)w.className='dot wd '+(d.wifi?'g':'r');if(n)n.className='dot nd '+(d.ntp?'g':'y');}).catch(()=>{});}
+setInterval(tick,1000);tick();
+const ids=['enabled','host','port','user','base'];async function load(){try{let r=await fetch('/api/mqtt');if(!r.ok)throw Error('Load failed');let x=await r.json();ids.forEach(k=>{let e=document.getElementById(k);if(k==='enabled')e.checked=x[k];else e.value=x[k]});document.getElementById('pwHint').textContent=x.passwordSet?'A password is currently saved.':'No password saved.';document.getElementById('status').textContent=x.connected?'Connected':'Disconnected'}catch(e){document.getElementById('status').textContent=e.message}}document.getElementById('f').onsubmit=async e=>{e.preventDefault();let x={};ids.forEach(k=>x[k]=k==='enabled'?document.getElementById(k).checked:document.getElementById(k).value);x.port=Number(x.port);x.password=document.getElementById('password').value;x.clearPassword=document.getElementById('clearPassword').checked;try{let r=await fetch('/api/mqtt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(x)});if(!r.ok)throw Error(await r.text());const hadNewPw=x.password.length>0;document.getElementById('password').value='';document.getElementById('clearPassword').checked=false;if(x.clearPassword)document.getElementById('pwHint').textContent='No password saved.';else if(hadNewPw)document.getElementById('pwHint').textContent='A password is currently saved.';document.getElementById('status').textContent='Saved; reconnecting.'}catch(err){document.getElementById('status').textContent=err.message}};load();
+</script></body></html>)MQTT";
+void mqttHandlePage(){if(!checkPageRateLimit()){server.send(429,"text/plain","Too many requests");return;}server.send_P(200,"text/html",mqttPage);}
+void mqttCallback(char *topic, byte *payload, unsigned int len) {
+  if (frState != FR_IDLE || !len || len>8) return;
+  String prefix=String(mqttCfg.base)+"/relay/"; String t(topic);
+  if(!t.startsWith(prefix) || !t.endsWith("/set")) return;
+  String id=t.substring(prefix.length(),t.length()-4);
+  if(!id.length()||id.length()>2) return;
+  for(unsigned i=0;i<id.length();i++) if(id[i]<'0'||id[i]>'9') return;
+  int n=(int)id.toInt(); if(n<1||n>(int)numRelays||n>MAX_RELAYS || id!=String(n)) return;
+  for (unsigned int i=0; i<len; ++i) if (payload[i]==0) return;
+  char cmd[9]; memcpy(cmd,payload,len); cmd[len]=0;
+  RelayConfig &r=relayConfigs[n-1];
+  if(!strcmp(cmd,"ON")) {r.manualOverride=true;r.manualState=true;}
+  else if(!strcmp(cmd,"OFF")) {r.manualOverride=true;r.manualState=false;}
+  else if(!strcmp(cmd,"AUTO")) {r.manualOverride=false;}
+  else return;
+  if(r.manualOverride && r.pin!=0xFF) digitalWrite(r.pin,r.activeLow ? !r.manualState : r.manualState);
+  else processRelaySchedules();
+  markRelayConfigDirty(); mqttForceStatus=true;
+}
+void mqttLoop() {
+  bool wifiUp = (WiFi.status() == WL_CONNECTED);
+  if(!mqttCfg.enabled || !mqttCfg.host[0] || frState!=FR_IDLE || !wifiUp || !wifiStationEnabled) {
+    if(mqttClient.connected()) {
+      if (wifiUp) {
+        char t[96]; snprintf(t,sizeof(t),"%s/availability",mqttCfg.base);
+        if (mqttClient.publish(t,"offline",true)) mqttClient.disconnect();
+        else mqttTransport.stop();
+      } else {
+        mqttTransport.stop();
+      }
+    }
+    return;
+  }
+  if(!mqttClient.connected()) {
+    if(mqttAttempted && (unsigned long)(millis()-mqttLastAttempt)<10000UL) return;
+    mqttAttempted=true; mqttLastAttempt=millis();
+    char cid[32]; snprintf(cid,sizeof(cid),"esp8266-%06X",ESP.getChipId());
+    char avail[96]; snprintf(avail,sizeof(avail),"%s/availability",mqttCfg.base);
+    const char* user=mqttCfg.user[0]?mqttCfg.user:nullptr;
+    const char* pass=mqttCfg.user[0]?mqttCfg.password:nullptr;
+    if(!mqttClient.connect(cid,user,pass,avail,0,true,"offline")) return;
+    char sub[96]; snprintf(sub,sizeof(sub),"%s/relay/+/set",mqttCfg.base);
+    if(!mqttClient.subscribe(sub,0)) {mqttClient.disconnect();return;}
+    if(!mqttClient.publish(avail,"online",true)) {mqttClient.disconnect();return;}
+    mqttForceStatus=true;
+  }
+  mqttClient.loop();
+  if(!mqttClient.connected()) return;
+  uint8_t curNum = (numRelays > MAX_RELAYS) ? MAX_RELAYS : numRelays;
+  if (mqttPrevNumRelays > curNum) {
+    for (int i = curNum; i < mqttPrevNumRelays && i < MAX_RELAYS; i++) {
+      char t[112]; snprintf(t,sizeof(t),"%s/relay/%d/state",mqttCfg.base,i+1);
+      mqttClient.publish(t,"",true);
+      mqttLastState[i] = "";
+    }
+  }
+  mqttPrevNumRelays = curNum;
+  bool periodic=(unsigned long)(millis()-mqttLastStatus)>=30000UL;
+  bool allOk = true;
+  for(int i=0;i<(int)curNum;i++) {
+    RelayConfig &r=relayConfigs[i];
+    bool assigned=r.pin!=0xFF; bool on=assigned && (r.activeLow ? !digitalRead(r.pin) : digitalRead(r.pin));
+    StaticJsonDocument<192> d; d["state"]=on?"ON":"OFF"; d["mode"]=r.manualOverride?"MANUAL":"AUTO"; d["assigned"]=assigned; d["name"]=r.name;
+    char body[192];
+    size_t blen = serializeJson(d,body,sizeof(body));
+    if (blen >= sizeof(body)) blen = sizeof(body) - 1;
+    body[blen] = '\0';
+    if(mqttForceStatus || periodic || strcmp(body,mqttLastState[i].c_str())!=0) {
+      char t[112]; snprintf(t,sizeof(t),"%s/relay/%d/state",mqttCfg.base,i+1);
+      if(mqttClient.publish(t,body,true)) mqttLastState[i]=body;
+      else allOk = false;
+    }
+    yield();
+  }
+  if(allOk) mqttForceStatus=false;
+  if(periodic && allOk) mqttLastStatus=millis();
+}
 
 // =============================================================================
 //  HTML PAGES
@@ -838,7 +1128,7 @@ function nightBadge(sc){
   if(!info) info = 'Always';
   if(a === b) return '<span class="night always">&#x25CF; Always ON (' + info + ')</span>';
   if(a > b) return '<span class="night">&#x1F319; Overnight (' + info + ')</span>';
-  return '<span class="night">&#x1F319; ' + info + '</span>';
+  return '<span class="night">&#x2600;&#xFE0F; ' + info + '</span>';
 }
 
 const NS = 8;
@@ -852,11 +1142,6 @@ let editingRelay = -1;
 let editingInput = null;
 let editSuppressBlur = false;
 let nameEditSeq = {};
-
-function requestLoad(force){
-  if(busyCount > 0){ pendingLoad = true; return; }
-  load(force);
-}
 
 function load(force){
   if(busyCount > 0) return;
@@ -1271,6 +1556,7 @@ function save(ri){
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({relay: ri, schedules: payloadSchedules})
   }, 15000).then(r => r.json()).then(d => {
+    if(!savingRelays[ri]) return;
     savingRelays[ri] = false;
     if(busyCount > 0) busyCount--;
     if(btn){ btn.disabled = false; btn.innerHTML = '&#x1F4BE; Save ' + safeName; }
@@ -1282,6 +1568,7 @@ function save(ri){
     }
     if(busyCount === 0 && pendingLoad){ pendingLoad = false; load(); }
   }).catch(() => {
+    if(!savingRelays[ri]) return;
     savingRelays[ri] = false;
     if(busyCount > 0) busyCount--;
     if(btn){ btn.disabled = false; btn.innerHTML = '&#x1F4BE; Save ' + safeName; }
@@ -1349,13 +1636,14 @@ const char wifi_html[] PROGMEM = R"raw(<!DOCTYPE html>
 </div>
 </div>
 <div class="netlist" id="netlist"></div>
-<div class="fg"><label>Password</label>
+<div class="fg"><label>Password (leave blank to keep)</label>
 <div class="input-row">
-<input type="password" id="pw" placeholder="Leave blank to keep current" autocomplete="new-password">
+<input type="password" id="pw" maxlength="63" placeholder="Enter wifi password">
 <button class="btn bscan" type="button" onclick="togglePw('pw',this)" style="white-space:nowrap">&#x1F441;</button>
 </div>
+<small id="staPwHint" style="display:none;color:#607D8B"></small>
+<label style="margin-top:6px;font-weight:400;font-size:12px"><input type="checkbox" id="clearStaPw"> Clear saved password (open network)</label>
 </div>
-<div class="fg"><label><input type="checkbox" id="clearPw"> Clear saved password</label></div>
 <button class="btn bsave" onclick="save()">&#x1F4BE; Save &amp; Connect</button>
 </div>
 
@@ -1399,6 +1687,7 @@ function getWiFiStatusText(statusCode) {
     case 4: return 'Connection failed';
     case 5: return 'Connection lost';
     case 6: return 'Wrong password';
+    case 7: return 'Disconnected';
     default: return 'Unknown status';
   }
 }
@@ -1436,7 +1725,13 @@ function toggleStation(){
 
 function loadWiFiInfo(){
   fetch('/api/wifi').then(r=>r.json()).then(d=>{
-    document.getElementById('ssid').value=d.ssid||'';
+    const ssidEl=document.getElementById('ssid');
+    if(document.activeElement!==ssidEl) ssidEl.value=d.ssid||'';
+    const hint=document.getElementById('staPwHint');
+    if(hint && typeof d.hasPassword==='boolean'){
+      hint.style.display='';
+      hint.textContent=d.hasPassword?'A password is currently saved.':'No password saved (open network).';
+    }
     const s=document.getElementById('status');
     s.style.display='';
     
@@ -1518,8 +1813,13 @@ function renderNets(nets){
   nl.innerHTML='';nl.appendChild(frag);
 }
 function save(){
-  const ssid=document.getElementById('ssid').value.trim();
-  if(!ssid){toast('SSID required',false);return;}
+  const ssid=document.getElementById('ssid').value;
+  if(!ssid||ssid.trim().length===0){toast('SSID required',false);return;}
+  if(new TextEncoder().encode(ssid).length>31){toast('SSID max 31 bytes',false);return;}
+  const pw=document.getElementById('pw').value;
+  const clearPw=document.getElementById('clearStaPw').checked;
+  if(!clearPw && pw.length>0 && pw.length<8){toast('Password must be 8-63 chars or blank',false);return;}
+  if(new TextEncoder().encode(pw).length>63){toast('Password max 63 bytes',false);return;}
   
   const s=document.getElementById('status');
   s.style.display='';
@@ -1529,10 +1829,16 @@ function save(){
   const saveBtn = document.querySelector('button.bsave[onclick="save()"]');
   if(saveBtn){ saveBtn.disabled = true; saveBtn.textContent = 'Saving\u2026'; }
 
-  fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid,password:document.getElementById('pw').value,clearPassword:document.getElementById('clearPw').checked})})
+  const payload={ssid};
+  if(clearPw){ payload.clearPassword=true; payload.password=''; }
+  else if(pw.length>0){ payload.password=pw; }
+
+  fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
   .then(r=>r.json()).then(d=>{
     if(saveBtn){ saveBtn.disabled = false; saveBtn.innerHTML = '&#x1F4BE; Save &amp; Connect'; }
     if(d.success){
+      document.getElementById('pw').value='';
+      document.getElementById('clearStaPw').checked=false;
       toast('Saved! Connecting to '+ssid+'...');
       setTimeout(loadWiFiInfo, 3000);
       setTimeout(loadWiFiInfo, 8000);
@@ -1601,10 +1907,14 @@ function save(){
   if(isNaN(h)||h<1||h>24){toast('Sync interval must be 1\u201324 h',false);return;}
   const srv=document.getElementById('srv').value.trim();
   if(!srv){toast('NTP server required',false);return;}
+  const gmt=parseInt(document.getElementById('gmt').value,10);
+  const dst=parseInt(document.getElementById('dst').value,10);
+  if(isNaN(gmt)||gmt<-43200||gmt>50400){toast('GMT offset must be -43200 to 50400 s',false);return;}
+  if(isNaN(dst)||dst<-7200||dst>7200){toast('DST offset must be -7200 to 7200 s',false);return;}
   fetch('/api/ntp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     ntpServer:srv,
-    gmtOffset:parseInt(document.getElementById('gmt').value),
-    daylightOffset:parseInt(document.getElementById('dst').value),
+    gmtOffset:gmt,
+    daylightOffset:dst,
     syncHours:h
   })}).then(r=>r.json()).then(d=>{if(d.success)toast('NTP settings saved!');else toast('Failed: '+(d&&d.error?d.error:'unknown'),false);})
   .catch(()=>toast('Error',false));
@@ -1613,7 +1923,7 @@ function sync(){
   const b=document.getElementById('sbtn');b.disabled=true;b.textContent='Syncing\u2026';
   fetch('/api/ntp/sync',{method:'POST'}).then(r=>r.json()).then(d=>{
     b.disabled=false;b.innerHTML='&#x1F504; Sync NTP';
-    if(d.success)toast('Sync requested \u2014 check clock in a few seconds');else toast('Sync failed \u2014 check WiFi',false);
+    if(d.success)toast('Sync requested \u2014 check clock in a few seconds');else toast(d&&d.error?d.error:'Sync failed \u2014 check WiFi',false);
     setTimeout(tick, 2500);
   }).catch(()=>{b.disabled=false;b.innerHTML='&#x1F504; Sync NTP';toast('Error',false);});
 }
@@ -1631,10 +1941,10 @@ function syncFromBrowser(){
           document.getElementById('clk').textContent=d.time||'--:--:--';
           var _de=document.getElementById('day');if(_de)_de.textContent=d.day||'---';
           var _dte=document.getElementById('date');if(_dte)_dte.textContent=d.date||'--/--/----';
-        });
+        }).catch(()=>{});
       }, 500);
     }else toast('Browser sync failed: '+(d.error||'unknown'),false);
-  }).catch(()=>{b.disabled=false;b.innerHTML='&#x1F310; Sync from Browser';toast('Error',false);});
+  }).catch(()=>{b.disabled=false;b.innerHTML='&#x1F310; Sync Browser';toast('Error',false);});
 }
 </script></body></html>)raw";
 
@@ -1659,11 +1969,13 @@ const char ap_html[] PROGMEM = R"raw(<!DOCTYPE html>
 <div class="card fcrd">
 <div class="alert aw">&#x26A0;&#xFE0F; Changes will apply immediately without restarting the device.</div>
 <div class="fg"><label>AP SSID</label><input type="text" id="ssid" maxlength="31" required></div>
-<div class="fg"><label>AP Password</label>
+<div class="fg"><label>AP Password (leave blank to keep)</label>
 <div class="input-row">
-<input type="password" id="pw" minlength="8" placeholder="Leave blank to keep current">
+<input type="password" id="pw" minlength="8" maxlength="31" placeholder="Enter new AP password">
 <button class="btn bscan" type="button" onclick="togglePw('pw',this)" style="white-space:nowrap">&#x1F441;</button>
 </div>
+<small id="pwHint" style="display:none;color:#607D8B"></small>
+<label style="margin-top:6px;font-weight:400;font-size:12px"><input type="checkbox" id="clearPw"> Clear saved password (open network)</label>
 <small id="pwWarn" style="display:none;color:#C62828">&#x26A0; Open network &mdash; anyone can connect.</small>
 </div>
 <div class="fg">
@@ -1684,7 +1996,6 @@ const char ap_html[] PROGMEM = R"raw(<!DOCTYPE html>
 <option value="1">Hidden (do not broadcast)</option>
 </select>
 </div>
-<div class="fg"><label><input type="checkbox" id="clearPw"> Clear saved password (open network)</label></div>
 <button type="button" class="btn bsave" onclick="save()">&#x1F4BE; Save &amp; Apply</button>
 </div>
 </main>
@@ -1694,40 +2005,56 @@ function togglePw(id,btn){const el=document.getElementById(id);if(!el)return;el.
 function toast(m,ok=true){const t=document.getElementById('toast');t.textContent=m;t.className='show '+(ok?'ok':'er');clearTimeout(t._t);t._t=setTimeout(()=>t.className='',3000);}
 function tick(){fetch('/api/time').then(r=>r.json()).then(d=>{document.getElementById('clk').textContent=d.time||'--:--:--';var _de=document.getElementById('day');if(_de)_de.textContent=d.day||'---';var _dte=document.getElementById('date');if(_dte)_dte.textContent=d.date||'--/--/----';const w=document.querySelector('.wd'),n=document.querySelector('.nd');if(w)w.className='dot wd '+(d.wifi?'g':'r');if(n)n.className='dot nd '+(d.ntp?'g':'y');}).catch(()=>{});}
 setInterval(tick,1000);tick();
+let apHasSavedPw = false;
 function refreshPwWarn(){
   const pwEl = document.getElementById('pw');
+  const clrEl = document.getElementById('clearPw');
   const warnEl = document.getElementById('pwWarn');
+  const hintEl = document.getElementById('pwHint');
   if(!pwEl || !warnEl) return;
-  warnEl.style.display = (pwEl.value.length === 0) ? '' : 'none';
+  const willBeOpen = (clrEl && clrEl.checked) || (!apHasSavedPw && pwEl.value.length === 0);
+  warnEl.style.display = willBeOpen ? '' : 'none';
+  if(hintEl){
+    hintEl.style.display = '';
+    hintEl.textContent = apHasSavedPw ? 'A password is currently saved.' : 'No password saved.';
+  }
 }
 fetch('/api/ap').then(r=>r.json()).then(d=>{
   document.getElementById('ssid').value=d.ap_ssid||'';
   document.getElementById('ch').value=d.ap_channel||6;
   document.getElementById('hidden').value=d.ap_hidden?'1':'0';
-  var hasPw = (d.hasPassword === true) || (typeof d.ap_password === 'string' && d.ap_password.length > 0);
-  document.getElementById('pwWarn').style.display = hasPw ? 'none' : '';
+  apHasSavedPw = (d.hasPassword === true) || (typeof d.ap_password === 'string' && d.ap_password.length > 0);
+  refreshPwWarn();
 }).catch(()=>{
   refreshPwWarn();
 });
-document.getElementById('pw').addEventListener('input',function(){
-  document.getElementById('pwWarn').style.display = (this.value.length === 0) ? '' : 'none';
-});
+document.getElementById('pw').addEventListener('input', refreshPwWarn);
+document.getElementById('clearPw').addEventListener('change', refreshPwWarn);
 function save(){
   const ssid=document.getElementById('ssid').value;
   const pw=document.getElementById('pw').value;
-  if(ssid.length<1||ssid.length>31){toast('AP SSID must be 1-31 characters',false);return;}
-  if(pw.length>0&&pw.length<8){toast('Password must be 8+ chars or blank',false);return;}
+  const clearPw=document.getElementById('clearPw').checked;
+  if(ssid.length<1||new TextEncoder().encode(ssid).length>31){toast('AP SSID must be 1-31 bytes',false);return;}
+  if(!clearPw&&pw.length>0&&(pw.length<8||new TextEncoder().encode(pw).length>31)){toast('Password must be 8-31 bytes or blank',false);return;}
   const btn=document.querySelector('button.bsave[onclick="save()"]');
   if(btn){btn.disabled=true;btn.textContent='Applying\u2026';}
-  fetch('/api/ap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+  const payload={
     ap_ssid:ssid,
-    ap_password:pw,
-    clearPassword:document.getElementById('clearPw').checked,
-    ap_channel:parseInt(document.getElementById('ch').value),
+    ap_channel:parseInt(document.getElementById('ch').value,10),
     ap_hidden:document.getElementById('hidden').value==='1'
-  })}).then(r=>r.json()).then(d=>{
+  };
+  if(clearPw){ payload.clearPassword=true; payload.ap_password=''; }
+  else if(pw.length>0){ payload.ap_password=pw; }
+  fetch('/api/ap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json()).then(d=>{
     if(btn){btn.disabled=false;btn.innerHTML='&#x1F4BE; Save &amp; Apply';}
-    if(d&&d.success){toast('AP settings applied!');}
+    if(d&&d.success){
+      if(clearPw) apHasSavedPw = false;
+      else if(pw.length>0) apHasSavedPw = true;
+      document.getElementById('pw').value='';
+      document.getElementById('clearPw').checked=false;
+      refreshPwWarn();
+      toast('AP settings applied!');
+    }
     else{toast('Failed: '+((d&&d.error)?d.error:'unknown'),false);}
   }).catch(()=>{
     if(btn){btn.disabled=false;btn.innerHTML='&#x1F4BE; Save &amp; Apply';}
@@ -1894,7 +2221,6 @@ function commitPendingNames(){
 }
 
 function render(){
-  commitPendingNames();
   const tb=document.getElementById('pinBody');
   tb.innerHTML='';
   pinCfg.relays.forEach((r,i)=>{
@@ -1903,9 +2229,9 @@ function render(){
     const isCustom = (r.activeLow !== pinCfg.globalActiveLow);
     const customIndicator = isCustom ? ' <span style="font-size:10px;color:#F9A825;">✦</span>' : '';
     tr.innerHTML='<td><strong>Relay '+(i+1)+'</strong></td>'+
-      '<td><input type="text" value="'+escapeHtml(r.name||('Relay '+(i+1)))+'" maxlength="15" onchange="pinCfg.relays['+i+'].name=utf8Clamp(this.value,15)" style="width:110px;padding:5px;border:1px solid #CFD8DC;border-radius:4px"></td>'+
+      '<td><input type="text" value="'+escapeHtml(r.name||('Relay '+(i+1)))+'" maxlength="15" oninput="pinCfg.relays['+i+'].name=utf8Clamp(this.value,15);markPinsDirty();" onchange="pinCfg.relays['+i+'].name=utf8Clamp(this.value,15);markPinsDirty();" style="width:110px;padding:5px;border:1px solid #CFD8DC;border-radius:4px"></td>'+
       '<td><select onchange="var v=parseInt(this.value); if(!isNaN(v)) updatePin('+i+',v);" style="padding:5px;border:1px solid #CFD8DC;border-radius:4px">'+getPinOpts(r.pin)+'</select></td>'+
-      '<td><select onchange="pinCfg.relays['+i+'].activeLow=this.value===\'1\'" style="padding:5px;border:1px solid #CFD8DC;border-radius:4px;'+(isCustom?'background:#FFF8E1;':'')+'"><option value="1" '+(r.activeLow?'selected':'')+'>Active LOW</option><option value="0" '+(!r.activeLow?'selected':'')+'>Active HIGH</option></select>'+customIndicator+'</td>'+
+      '<td><select onchange="pinCfg.relays['+i+'].activeLow=this.value===\'1\';markPinsDirty();render();" style="padding:5px;border:1px solid #CFD8DC;border-radius:4px;'+(isCustom?'background:#FFF8E1;':'')+'"><option value="1" '+(r.activeLow?'selected':'')+'>Active LOW</option><option value="0" '+(!r.activeLow?'selected':'')+'>Active HIGH</option></select>'+customIndicator+'</td>'+
       '<td><button class="btn bremove" onclick="removeRelay('+i+')" '+(pinCfg.relays.length<2?'disabled':'')+'>\u2715</button></td>';
     tb.appendChild(tr);
   });
@@ -1934,6 +2260,7 @@ function renderAvail(){
 }
 
 function updatePin(idx,pin){
+  commitPendingNames();
   pinCfg.relays[idx].pin=pin;
   markPinsDirty();
   render();
@@ -2128,9 +2455,10 @@ function loadSys(){
     document.getElementById('sup').textContent=fmtUp(upSec);
     document.getElementById('smd').textContent=d.mdnsHostname;
     document.getElementById('srs').textContent=d.wifiConnected?rssiDesc(d.rssi):'\u2014';
-    document.getElementById('snt').textContent=d.ntpSynced?(d.ntpSyncAge>=60?Math.floor(d.ntpSyncAge/60)+' min ago':'Just now'):'Never';
+    document.getElementById('snt').textContent=(d.ntpSyncAge!==undefined&&d.ntpSyncAge>=0)?(d.ntpSyncAge>=86400?Math.floor(d.ntpSyncAge/86400)+'d '+Math.floor((d.ntpSyncAge%86400)/3600)+'h ago':(d.ntpSyncAge>=3600?Math.floor(d.ntpSyncAge/3600)+'h '+Math.floor((d.ntpSyncAge%3600)/60)+'m ago':(d.ntpSyncAge>=60?Math.floor(d.ntpSyncAge/60)+' min ago':'Just now'))):'Never';
     document.getElementById('sns').textContent=d.ntpServer||'\u2014';
-    document.getElementById('hn').value=d.hostname||'esp8266relay';
+    const hnEl=document.getElementById('hn');
+    if(document.activeElement!==hnEl) hnEl.value=d.hostname||'esp8266relay';
     document.getElementById('sws').textContent=d.wifiStationEnabled?'Enabled':'Disabled';
     
     const rtcDiv = document.getElementById('srtc');
@@ -2153,7 +2481,7 @@ function saveHn(){
   const h=document.getElementById('hn').value.trim().toLowerCase().replace(/[^a-z0-9\-]/g,'');
   if(!h){toast('Invalid hostname',false);return;}
   fetch('/api/system',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hostname:h})})
-  .then(r=>r.json()).then(d=>{if(d.success)toast('Hostname saved \u2014 mDNS restarted');else toast('Failed',false);})
+  .then(r=>r.json()).then(d=>{if(d.success)toast('Hostname saved \u2014 mDNS restarted');else toast((d&&d.error)?d.error:'Failed',false);})
   .catch(()=>toast('Error',false));
 }
 function rst(){
@@ -2175,1446 +2503,6 @@ function fct(){
 }
 </script></body></html>)raw";
 
-// MQTT configuration and runtime state
-#define MQTT_CONFIG_FILE "/mqtt.cfg"
-#define MQTT_CONFIG_MAGIC 0x4D515454UL
-#define MQTT_CONFIG_VERSION 1
-#define MQTT_RX_TOPIC_MAX 192
-#define MQTT_RX_PAYLOAD_MAX 1800
-#define MQTT_PACKET_BUFFER 2048
-#define MQTT_TLS_MIN_HEAP 20000UL
-#define MQTT_RECONNECT_MIN 5000UL
-#define MQTT_RECONNECT_MAX 300000UL
-#define MQTT_STATE_INTERVAL 500UL
-#define MQTT_SYSTEM_INTERVAL 30000UL
-#define MQTT_SCHEDULES_PER_RELAY 8
-#define MQTT_MAX_ROOT_CA 2048
-
-struct MqttConfig {
-    uint32_t magic;
-    uint8_t version;
-    uint8_t enabled;
-    uint8_t remoteAdminEnabled;
-    uint8_t commandQos;
-    uint8_t useTLS;
-    uint16_t port;
-    char host[64];
-    char username[32];
-    char password[64];
-    char baseTopic[64];
-    char clientId[32];
-    char rootCA[MQTT_MAX_ROOT_CA];
-    uint8_t reserved[16];
-};
-
-struct MqttIncomingMessage {
-    char topic[MQTT_RX_TOPIC_MAX];
-    char payload[MQTT_RX_PAYLOAD_MAX + 1];
-    uint16_t length;
-};
-
-MqttConfig mqttConfig;
-WiFiClient mqttTcpTransport;
-BearSSL::WiFiClientSecure mqttTlsTransport;
-PubSubClient mqttClient;
-BearSSL::X509List* mqttTrustAnchors = nullptr;
-MqttIncomingMessage mqttIncomingMessage;
-bool mqttMessagePending = false;
-bool mqttConnectedFlag = false;
-bool mqttStatePublishPending = false;
-bool mqttScanPublishPending = false;
-volatile uint16_t mqttWiFiScanGeneration = 0;
-bool mqttTransportReady = false;
-bool mqttWasStationReady = false;
-unsigned long mqttLastAttempt = 0;
-unsigned long mqttRetryDelay = MQTT_RECONNECT_MIN;
-unsigned long mqttLastStatePoll = 0;
-unsigned long mqttLastSystemPublish = 0;
-unsigned long mqttLastSnapshotStep = 0;
-uint8_t mqttSnapshotRelay = 0;
-uint8_t mqttSnapshotClearRelay = 0;
-uint8_t mqttSnapshotRelayCount = 0;
-uint8_t mqttLastRelayCount = 0;
-bool mqttClearRetiredRelays = false;
-bool mqttCachedState[MAX_RELAYS];
-bool mqttCachedMode[MAX_RELAYS];
-bool mqttCachedRelayValid[MAX_RELAYS];
-uint32_t mqttCachedNameHash[MAX_RELAYS];
-uint32_t mqttCachedScheduleHash[MAX_RELAYS];
-char mqttLastError[64] = "disabled";
-char mqttAvailabilityTopic[MQTT_RX_TOPIC_MAX];
-
-void initMqttDefaults();
-void loadMqttConfig();
-bool saveMqttConfig(const MqttConfig* cfg);
-void initializeMqttClient();
-void requestMqttReconfigure();
-void shutdownMqtt();
-void mqttService();
-void mqttProcessCommand();
-void mqttPublishPeriodic();
-void mqttPublishMetadata();
-void mqttCallback(char* topic, byte* payload, unsigned int length);
-void handleMqttPage();
-void handleGetMqtt();
-void handleSaveMqtt();
-
-static bool mqttValidBaseTopic(const char* s) {
-    if (!s) return false;
-    size_t n = strnlen(s, 64);
-    if (n == 0 || n >= 64 || s[0] == '/' || s[n - 1] == '/') return false;
-    bool slash = false;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/';
-        if (!ok || (c == '/' && slash)) return false;
-        slash = (c == '/');
-    }
-    return true;
-}
-
-static bool mqttValidClientId(const char* s) {
-    if (!s) return false;
-    size_t n = strnlen(s, 32);
-    if (n == 0 || n >= 32) return false;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
-    }
-    return true;
-}
-
-static bool mqttValidBrokerHost(const char* s) {
-    if (!s) return false;
-    size_t n = strnlen(s, 64);
-    if (n >= 64) return false;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-        if (!ok || (c == '.' && (i == 0 || s[i - 1] == '.'))) return false;
-    }
-    return true;
-}
-
-static bool mqttBuildTopic(char* out, size_t outSize, const char* suffix) {
-    if (!out || outSize == 0 || !mqttValidBaseTopic(mqttConfig.baseTopic) || !suffix) return false;
-    int n = snprintf(out, outSize, "%s/%s", mqttConfig.baseTopic, suffix);
-    return n > 0 && (size_t)n < outSize;
-}
-
-static uint32_t mqttHashText(const char* s) {
-    uint32_t h = 2166136261UL;
-    if (!s) return h;
-    while (*s) { h ^= (uint8_t)*s++; h *= 16777619UL; }
-    return h;
-}
-
-static void copyNameUtf8Safe(char* dst, size_t dstSize, const char* src) {
-    if (!dst || dstSize == 0) return;
-    dst[0] = '\0';
-    if (!src) return;
-    size_t maxBytes = dstSize - 1;
-    size_t i = 0;
-    while (src[i] != '\0' && i < maxBytes) {
-        uint8_t c = (uint8_t)src[i];
-        size_t seqLen;
-        if (c < 0x80)        seqLen = 1;
-        else if ((c & 0xE0) == 0xC0) seqLen = 2;
-        else if ((c & 0xF0) == 0xE0) seqLen = 3;
-        else if ((c & 0xF8) == 0xF0) seqLen = 4;
-        else                 seqLen = 1;
-        if (i + seqLen > maxBytes) break;
-        for (size_t k = 0; k < seqLen && src[i + k] != '\0'; ++k) dst[i + k] = src[i + k];
-        i += seqLen;
-    }
-    dst[i] = '\0';
-}
-
-static uint32_t mqttHashSchedule(const RelayConfig& r) {
-    uint32_t h = 2166136261UL;
-    const TimerSchedule& s = r.schedule;
-    for (uint8_t i = 0; i < MQTT_SCHEDULES_PER_RELAY; ++i) {
-        h = (h ^ s.startHour[i]) * 16777619UL;
-        h = (h ^ s.startMinute[i]) * 16777619UL;
-        h = (h ^ s.startSecond[i]) * 16777619UL;
-        h = (h ^ s.stopHour[i]) * 16777619UL;
-        h = (h ^ s.stopMinute[i]) * 16777619UL;
-        h = (h ^ s.stopSecond[i]) * 16777619UL;
-        h = (h ^ (s.enabled[i] ? 1 : 0)) * 16777619UL;
-        h = (h ^ s.days[i]) * 16777619UL;
-        h = (h ^ (uint8_t)(s.monthDays[i] & 0xFF)) * 16777619UL;
-        h = (h ^ (uint8_t)((s.monthDays[i] >> 8) & 0xFF)) * 16777619UL;
-        h = (h ^ (uint8_t)((s.monthDays[i] >> 16) & 0xFF)) * 16777619UL;
-        h = (h ^ (uint8_t)((s.monthDays[i] >> 24) & 0xFF)) * 16777619UL;
-        h = (h ^ (uint8_t)(s.monthMask[i] & 0xFF)) * 16777619UL;
-        h = (h ^ (uint8_t)(s.monthMask[i] >> 8)) * 16777619UL;
-    }
-    return h;
-}
-
-void initMqttDefaults() {
-    memset(&mqttConfig, 0, sizeof(mqttConfig));
-    mqttConfig.magic = MQTT_CONFIG_MAGIC;
-    mqttConfig.version = MQTT_CONFIG_VERSION;
-    mqttConfig.port = 1883;
-    mqttConfig.commandQos = 0;
-    if (mqttValidBaseTopic(sysConfig.hostname)) {
-        strncpy(mqttConfig.baseTopic, sysConfig.hostname, sizeof(mqttConfig.baseTopic) - 1);
-    } else {
-        strcpy(mqttConfig.baseTopic, "esp8266relay");
-    }
-    snprintf(mqttConfig.clientId, sizeof(mqttConfig.clientId), "esp8266-%06X", (unsigned int)(ESP.getChipId() & 0xFFFFFF));
-}
-
-void loadMqttConfig() {
-    initMqttDefaults();
-    if (LittleFS.exists(MQTT_CONFIG_FILE)) {
-        loadFromFile(MQTT_CONFIG_FILE, &mqttConfig, sizeof(mqttConfig));
-        if (mqttConfig.magic != MQTT_CONFIG_MAGIC || mqttConfig.version != MQTT_CONFIG_VERSION) {
-            initMqttDefaults();
-        }
-    }
-    mqttConfig.host[sizeof(mqttConfig.host) - 1] = '\0';
-    mqttConfig.username[sizeof(mqttConfig.username) - 1] = '\0';
-    mqttConfig.password[sizeof(mqttConfig.password) - 1] = '\0';
-    mqttConfig.baseTopic[sizeof(mqttConfig.baseTopic) - 1] = '\0';
-    mqttConfig.clientId[sizeof(mqttConfig.clientId) - 1] = '\0';
-    mqttConfig.rootCA[sizeof(mqttConfig.rootCA) - 1] = '\0';
-    if (!mqttValidBrokerHost(mqttConfig.host)) {
-        mqttConfig.host[0] = '\0';
-        mqttConfig.enabled = 0;
-    }
-    if (mqttConfig.port == 0) mqttConfig.port = mqttConfig.useTLS ? 8883 : 1883;
-    if (mqttConfig.commandQos > 1) mqttConfig.commandQos = 0;
-    if (!mqttValidBaseTopic(mqttConfig.baseTopic)) {
-        if (mqttValidBaseTopic(sysConfig.hostname)) strncpy(mqttConfig.baseTopic, sysConfig.hostname, sizeof(mqttConfig.baseTopic) - 1);
-        else strcpy(mqttConfig.baseTopic, "esp8266relay");
-    }
-    if (!mqttValidClientId(mqttConfig.clientId)) {
-        snprintf(mqttConfig.clientId, sizeof(mqttConfig.clientId), "esp8266-%06X", (unsigned int)(ESP.getChipId() & 0xFFFFFF));
-    }
-    mqttConfig.enabled = mqttConfig.enabled ? 1 : 0;
-    mqttConfig.remoteAdminEnabled = mqttConfig.remoteAdminEnabled ? 1 : 0;
-    mqttConfig.useTLS = mqttConfig.useTLS ? 1 : 0;
-    mqttConfig.magic = MQTT_CONFIG_MAGIC;
-    mqttConfig.version = MQTT_CONFIG_VERSION;
-    mqttBuildTopic(mqttAvailabilityTopic, sizeof(mqttAvailabilityTopic), "state/availability");
-}
-
-bool saveMqttConfig(const MqttConfig* cfg) {
-    if (!cfg) return false;
-    return saveToFileAtomic(MQTT_CONFIG_FILE, cfg, sizeof(MqttConfig));
-}
-
-static void mqttSetError(const char* s) {
-    if (!s) s = "unknown";
-    strncpy(mqttLastError, s, sizeof(mqttLastError) - 1);
-    mqttLastError[sizeof(mqttLastError) - 1] = '\0';
-}
-
-static bool mqttPreflightFileWrites(uint8_t count) {
-    if (count == 0) return true;
-    if (ESP.getFreeHeap() < MIN_HEAP_FOR_SAVE) return false;
-    uint16_t used = (elapsedSince(flashWriteHourStart) >= 3600000UL) ? 0 : flashWriteCounter;
-    return (uint16_t)(used + count) <= 100;
-}
-
-static bool mqttPublishText(const char* suffix, const char* payload, bool retained) {
-    if (!mqttClient.connected() || !suffix || !payload) return false;
-    char topic[MQTT_RX_TOPIC_MAX];
-    if (!mqttBuildTopic(topic, sizeof(topic), suffix)) return false;
-    if (strlen(topic) + strlen(payload) + 8 >= MQTT_PACKET_BUFFER) return false;
-    return mqttClient.publish(topic, payload, retained);
-}
-
-static void mqttPublishCommandResult(const char* command, bool ok, const char* message) {
-    String out;
-    if (!out.reserve(640)) return;
-    out = "{\"success\":";
-    out += ok ? "true" : "false";
-    out += ",\"command\":\"";
-    appendJsonEscaped(out, command ? command : "");
-    out += "\",\"message\":\"";
-    appendJsonEscaped(out, message ? message : "");
-    out += "\"}";
-    mqttPublishText("state/command_result", out.c_str(), false);
-}
-
-static bool mqttPrepareTransport() {
-    mqttTcpTransport.stop();
-    mqttTlsTransport.stop();
-    if (mqttTrustAnchors) {
-        delete mqttTrustAnchors;
-        mqttTrustAnchors = nullptr;
-    }
-    if (mqttConfig.useTLS) {
-        if (mqttConfig.rootCA[0] == '\0') {
-            mqttSetError("TLS requires a root CA certificate");
-            return false;
-        }
-        if (ESP.getFreeHeap() < MQTT_TLS_MIN_HEAP) {
-            mqttSetError("TLS deferred: insufficient free heap");
-            return false;
-        }
-        epoch64_t nowEpoch = getCurrentEpoch();
-        if (nowEpoch < EPOCH64_RTC_MIN || nowEpoch > EPOCH64_APP_MAX) {
-            mqttSetError("TLS requires a valid device time");
-            return false;
-        }
-        mqttTrustAnchors = new BearSSL::X509List(mqttConfig.rootCA);
-        if (!mqttTrustAnchors) {
-            mqttSetError("Unable to allocate TLS trust anchor");
-            return false;
-        }
-        mqttTlsTransport.setTrustAnchors(mqttTrustAnchors);
-        mqttTlsTransport.setX509Time((time_t)nowEpoch);
-        mqttTlsTransport.setTimeout(5000);
-        mqttClient.setClient(mqttTlsTransport);
-    } else {
-        mqttTcpTransport.setTimeout(3000);
-        mqttClient.setClient(mqttTcpTransport);
-    }
-    mqttClient.setServer(mqttConfig.host, mqttConfig.port);
-    return true;
-}
-
-void initializeMqttClient() {
-    mqttClient.setCallback(mqttCallback);
-    mqttClient.setKeepAlive(25);
-    mqttClient.setSocketTimeout(3);
-    mqttTransportReady = mqttClient.setBufferSize(MQTT_PACKET_BUFFER);
-    if (!mqttTransportReady) mqttSetError("Unable to allocate MQTT packet buffer");
-    mqttRetryDelay = MQTT_RECONNECT_MIN;
-    mqttLastAttempt = 0;
-    mqttConnectedFlag = false;
-    mqttStatePublishPending = false;
-    mqttLastStatePoll = millis();
-    mqttLastSystemPublish = millis();
-}
-
-void requestMqttReconfigure() {
-    if (mqttClient.connected()) {
-        mqttPublishText("state/availability", "offline", true);
-        mqttClient.disconnect();
-    }
-    mqttTcpTransport.stop();
-    mqttTlsTransport.stop();
-    mqttConnectedFlag = false;
-    mqttRetryDelay = MQTT_RECONNECT_MIN;
-    mqttLastAttempt = 0;
-    mqttStatePublishPending = false;
-    mqttMessagePending = false;
-    mqttScanPublishPending = false;
-    memset(mqttCachedRelayValid, 0, sizeof(mqttCachedRelayValid));
-    memset(mqttCachedNameHash, 0, sizeof(mqttCachedNameHash));
-    memset(mqttCachedScheduleHash, 0, sizeof(mqttCachedScheduleHash));
-}
-
-void shutdownMqtt() {
-    if (mqttClient.connected()) {
-        mqttPublishText("state/availability", "offline", true);
-        mqttClient.disconnect();
-    }
-    mqttTcpTransport.stop();
-    mqttTlsTransport.stop();
-    mqttConnectedFlag = false;
-    mqttStatePublishPending = false;
-    mqttMessagePending = false;
-}
-
-void mqttCallback(char* topic, byte* payload, unsigned int length) {
-    if (mqttMessagePending) return;
-    if (!topic || length > MQTT_RX_PAYLOAD_MAX || (length > 0 && !payload)) {
-        mqttSetError("Incoming MQTT message is invalid or too large");
-        return;
-    }
-    if (length > 0 && memchr(payload, '\0', length) != nullptr) {
-        mqttSetError("Binary MQTT command payload is not supported");
-        return;
-    }
-    size_t topicLength = strnlen(topic, MQTT_RX_TOPIC_MAX);
-    if (topicLength == 0 || topicLength >= MQTT_RX_TOPIC_MAX) {
-        mqttSetError("Incoming MQTT topic too large");
-        return;
-    }
-    memcpy(mqttIncomingMessage.topic, topic, topicLength);
-    mqttIncomingMessage.topic[topicLength] = '\0';
-    if (length && payload) memcpy(mqttIncomingMessage.payload, payload, length);
-    mqttIncomingMessage.payload[length] = '\0';
-    mqttIncomingMessage.length = (uint16_t)length;
-    mqttMessagePending = true;
-}
-
-static bool mqttPayloadIs(const char* payload, const char* expected) {
-    if (!payload || !expected) return false;
-    while (*payload && isspace((unsigned char)*payload)) ++payload;
-    size_t n = strlen(payload);
-    while (n > 0 && isspace((unsigned char)payload[n - 1])) --n;
-    if (strlen(expected) != n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (toupper((unsigned char)payload[i]) != toupper((unsigned char)expected[i])) return false;
-    }
-    return true;
-}
-
-static bool mqttJsonError(DeserializationError err, char* message, size_t size) {
-    if (!err) return false;
-    if (message && size) snprintf(message, size, "Invalid JSON: %s", err.c_str());
-    return true;
-}
-
-static bool mqttSetRelaySchedule(uint8_t relay, const char* payload, char* message, size_t messageSize) {
-    if (relay >= numRelays || relay >= MAX_RELAYS) {
-        snprintf(message, messageSize, "Relay out of range");
-        return false;
-    }
-    if (ESP.getFreeHeap() < 12000UL) {
-        snprintf(message, messageSize, "Insufficient free heap for schedule update");
-        return false;
-    }
-    DynamicJsonDocument doc(3072);
-    DeserializationError err = deserializeJson(doc, payload);
-    if (mqttJsonError(err, message, messageSize)) return false;
-    JsonArray schedules = doc["schedules"].as<JsonArray>();
-    if (schedules.isNull() || schedules.size() > MQTT_SCHEDULES_PER_RELAY) {
-        snprintf(message, messageSize, "Expected schedules array with at most 8 entries");
-        return false;
-    }
-    TimerSchedule newSchedule = relayConfigs[relay].schedule;
-    uint8_t s = 0;
-    for (JsonObject sc : schedules) {
-        int sh = sc["startHour"] | 0;
-        int sm = sc["startMinute"] | 0;
-        int ss = sc["startSecond"] | 0;
-        int eh = sc["stopHour"] | 0;
-        int em = sc["stopMinute"] | 0;
-        int es = sc["stopSecond"] | 0;
-        int days = sc["days"] | 0x7F;
-        uint32_t monthDays = sc["monthDays"] | 0UL;
-        uint32_t monthMask = sc["monthMask"] | 0UL;
-        if (sh < 0 || sh > 23 || eh < 0 || eh > 23 || sm < 0 || sm > 59 ||
-            em < 0 || em > 59 || ss < 0 || ss > 59 || es < 0 || es > 59 ||
-            days < 0 || days > 0x7F || monthDays > 0x7FFFFFFFUL || monthMask > 0x0FFFUL) {
-            snprintf(message, messageSize, "Schedule field out of range");
-            return false;
-        }
-        newSchedule.startHour[s] = (uint8_t)sh;
-        newSchedule.startMinute[s] = (uint8_t)sm;
-        newSchedule.startSecond[s] = (uint8_t)ss;
-        newSchedule.stopHour[s] = (uint8_t)eh;
-        newSchedule.stopMinute[s] = (uint8_t)em;
-        newSchedule.stopSecond[s] = (uint8_t)es;
-        newSchedule.enabled[s] = sc["enabled"] | false;
-        newSchedule.days[s] = (uint8_t)days;
-        newSchedule.monthDays[s] = monthDays;
-        newSchedule.monthMask[s] = (uint16_t)monthMask;
-        ++s;
-    }
-    for (; s < MQTT_SCHEDULES_PER_RELAY; ++s) {
-        newSchedule.startHour[s] = 0;
-        newSchedule.startMinute[s] = 0;
-        newSchedule.startSecond[s] = 0;
-        newSchedule.stopHour[s] = 0;
-        newSchedule.stopMinute[s] = 0;
-        newSchedule.stopSecond[s] = 0;
-        newSchedule.enabled[s] = false;
-        newSchedule.days[s] = 0x7F;
-        newSchedule.monthDays[s] = 0;
-        newSchedule.monthMask[s] = 0;
-    }
-    relayConfigs[relay].schedule = newSchedule;
-    markConfigDirty();
-    processRelaySchedules();
-    snprintf(message, messageSize, "Schedule saved");
-    return true;
-}
-
-static bool mqttSetWifiConfig(const char* payload, char* message, size_t messageSize) {
-    DynamicJsonDocument doc(512);
-    DeserializationError err = deserializeJson(doc, payload);
-    if (mqttJsonError(err, message, messageSize)) return false;
-    const char* ssidRaw = doc["ssid"];
-    const char* password = doc["password"];
-    if (!ssidRaw) {
-        snprintf(message, messageSize, "SSID and password are required and must fit their limits");
-        return false;
-    }
-    char ssidBuffer[32];
-    {
-        const char* s = ssidRaw;
-        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-        const char* e = s + strlen(s);
-        while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
-        size_t n = (size_t)(e - s);
-        if (n > 31) n = 31;
-        memcpy(ssidBuffer, s, n);
-        ssidBuffer[n] = '\0';
-    }
-    const char* ssid = ssidBuffer;
-    if (strlen(ssid) == 0 || !password || strlen(password) > 63) {
-        snprintf(message, messageSize, "SSID and password are required and must fit their limits");
-        return false;
-    }
-    char oldSsid[sizeof(sysConfig.sta_ssid)];
-    char oldPassword[sizeof(sysConfig.sta_password)];
-    memcpy(oldSsid, sysConfig.sta_ssid, sizeof(oldSsid));
-    memcpy(oldPassword, sysConfig.sta_password, sizeof(oldPassword));
-    strncpy(sysConfig.sta_ssid, ssid, sizeof(sysConfig.sta_ssid) - 1);
-    sysConfig.sta_ssid[sizeof(sysConfig.sta_ssid) - 1] = '\0';
-    strncpy(sysConfig.sta_password, password, sizeof(sysConfig.sta_password) - 1);
-    sysConfig.sta_password[sizeof(sysConfig.sta_password) - 1] = '\0';
-    if (!saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig))) {
-        memcpy(sysConfig.sta_ssid, oldSsid, sizeof(oldSsid));
-        memcpy(sysConfig.sta_password, oldPassword, sizeof(oldPassword));
-        snprintf(message, messageSize, "Unable to save WiFi settings");
-        return false;
-    }
-    if (wifiStationEnabled) {
-        wifiConnected = false;
-        wcsState = WCS_IDLE;
-        pendingWiFiReconnect = true;
-        pendingWiFiReconnectAt = millis();
-    }
-    snprintf(message, messageSize, "WiFi settings saved");
-    return true;
-}
-
-static bool mqttSetNtpConfig(const char* payload, char* message, size_t messageSize) {
-    DynamicJsonDocument doc(512);
-    DeserializationError err = deserializeJson(doc, payload);
-    if (mqttJsonError(err, message, messageSize)) return false;
-    const char* serverName = doc["ntpServer"] | sysConfig.ntp_server;
-    bool serverNameValid = serverName && strlen(serverName) > 0 && strlen(serverName) < sizeof(sysConfig.ntp_server);
-    if (serverNameValid) {
-        for (const unsigned char* p = (const unsigned char*)serverName; *p; ++p) {
-            if (isspace(*p) || *p < 0x21 || *p > 0x7E) { serverNameValid = false; break; }
-        }
-    }
-    if (!serverNameValid) {
-        snprintf(message, messageSize, "Invalid NTP server name");
-        return false;
-    }
-    long gmt = doc["gmtOffset"] | sysConfig.gmt_offset;
-    long dst = doc["daylightOffset"] | sysConfig.daylight_offset;
-    long syncHours = doc["syncHours"] | extConfig.ntp_sync_hours;
-    if (gmt < -43200L || gmt > 50400L || dst < -7200L || dst > 7200L || syncHours < 1 || syncHours > 24) {
-        snprintf(message, messageSize, "NTP setting out of range");
-        return false;
-    }
-    if (!mqttPreflightFileWrites(2)) {
-        snprintf(message, messageSize, "Insufficient flash-write budget or free heap for NTP settings");
-        return false;
-    }
-    SystemConfig oldSystem = sysConfig;
-    ExtConfig oldExt = extConfig;
-    strncpy(sysConfig.ntp_server, serverName, sizeof(sysConfig.ntp_server) - 1);
-    sysConfig.ntp_server[sizeof(sysConfig.ntp_server) - 1] = '\0';
-    sysConfig.gmt_offset = gmt;
-    sysConfig.daylight_offset = (int)dst;
-    extConfig.ntp_sync_hours = (uint8_t)syncHours;
-    bool ok = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-    if (ok) ok = saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
-    if (!ok) {
-        sysConfig = oldSystem;
-        extConfig = oldExt;
-        snprintf(message, messageSize, "Unable to save NTP settings");
-        return false;
-    }
-    if (wifiConnected) {
-        timeClient.setPoolServerName(sysConfig.ntp_server);
-        timeClient.setTimeOffset(0);
-    }
-    snprintf(message, messageSize, "NTP settings saved");
-    return true;
-}
-
-static bool mqttSetApConfig(const char* payload, char* message, size_t messageSize) {
-    DynamicJsonDocument doc(512);
-    DeserializationError err = deserializeJson(doc, payload);
-    if (mqttJsonError(err, message, messageSize)) return false;
-    const char* ssid = doc["ap_ssid"];
-    const char* password = doc["ap_password"];
-    if (!password) password = sysConfig.ap_password;
-    if (!ssid || strlen(ssid) == 0 || strlen(ssid) > 31 || strlen(password) > 31 ||
-        (strlen(password) > 0 && strlen(password) < 8)) {
-        snprintf(message, messageSize, "Invalid AP SSID or password");
-        return false;
-    }
-    if (!mqttPreflightFileWrites(2)) {
-        snprintf(message, messageSize, "Insufficient flash-write budget or free heap for AP settings");
-        return false;
-    }
-    SystemConfig oldSystem = sysConfig;
-    ExtConfig oldExt = extConfig;
-    strncpy(sysConfig.ap_ssid, ssid, sizeof(sysConfig.ap_ssid) - 1);
-    sysConfig.ap_ssid[sizeof(sysConfig.ap_ssid) - 1] = '\0';
-    strncpy(sysConfig.ap_password, password, sizeof(sysConfig.ap_password) - 1);
-    sysConfig.ap_password[sizeof(sysConfig.ap_password) - 1] = '\0';
-    if (doc.containsKey("ap_channel")) {
-        int ch = doc["ap_channel"] | extConfig.ap_channel;
-        if (ch < 1 || ch > 13) { sysConfig = oldSystem; extConfig = oldExt; snprintf(message, messageSize, "Invalid AP channel"); return false; }
-        extConfig.ap_channel = (uint8_t)ch;
-    }
-    if (doc.containsKey("ap_hidden")) extConfig.ap_hidden = doc["ap_hidden"] ? 1 : 0;
-    bool ok = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-    if (ok) ok = saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
-    if (!ok) {
-        sysConfig = oldSystem;
-        extConfig = oldExt;
-        snprintf(message, messageSize, "Unable to save AP settings");
-        return false;
-    }
-    pendingAPRestart = true;
-    pendingAPRestartAt = millis();
-    snprintf(message, messageSize, "AP settings saved; restart scheduled");
-    return true;
-}
-
-static bool mqttSetHostname(const char* payload, char* message, size_t messageSize) {
-    size_t n = strnlen(payload, sizeof(sysConfig.hostname));
-    if (n == 0 || n >= sizeof(sysConfig.hostname)) {
-        snprintf(message, messageSize, "Hostname must be 1-31 characters");
-        return false;
-    }
-    char oldHost[sizeof(sysConfig.hostname)];
-    memcpy(oldHost, sysConfig.hostname, sizeof(oldHost));
-    for (size_t i = 0; i < n; ++i) {
-        char c = payload[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '-')) c = '-';
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        sysConfig.hostname[i] = c;
-    }
-    sysConfig.hostname[n] = '\0';
-    if (!saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig))) {
-        memcpy(sysConfig.hostname, oldHost, sizeof(oldHost));
-        snprintf(message, messageSize, "Unable to save hostname");
-        return false;
-    }
-    if (wifiConnected && wifiStationEnabled) startMDNS();
-    snprintf(message, messageSize, "Hostname saved");
-    return true;
-}
-
-static bool mqttSetPinConfig(const char* payload, char* message, size_t messageSize) {
-    if (ESP.getFreeHeap() < 16000UL) {
-        snprintf(message, messageSize, "Insufficient free heap for pin update");
-        return false;
-    }
-    DynamicJsonDocument doc(2048);
-    DeserializationError err = deserializeJson(doc, payload);
-    if (mqttJsonError(err, message, messageSize)) return false;
-    int requested = doc["numRelays"] | -1;
-    bool globalLow = doc["globalActiveLow"] | relayActiveLow;
-    JsonArray relays = doc["relays"].as<JsonArray>();
-    static const uint8_t validPins[] = {16, 14, 12, 13, 3, 1};
-    if (requested < 1 || requested > 6 || relays.isNull() || relays.size() != (size_t)requested) {
-        snprintf(message, messageSize, "Pin configuration must contain 1-6 relays");
-        return false;
-    }
-    bool used[6] = {false, false, false, false, false, false};
-    for (JsonObject r : relays) {
-        int p = r["pin"] | -1;
-        int k = -1;
-        for (uint8_t i = 0; i < 6; ++i) if (validPins[i] == p) { k = i; break; }
-        if (k < 0 || used[k]) {
-            snprintf(message, messageSize, "Invalid or duplicate GPIO pin");
-            return false;
-        }
-        used[k] = true;
-    }
-    if (!mqttPreflightFileWrites(2)) {
-        snprintf(message, messageSize, "Insufficient flash-write budget or free heap for pin configuration");
-        return false;
-    }
-    RelayConfig* oldRelays = (RelayConfig*)malloc(sizeof(RelayConfig) * MAX_RELAYS);
-    if (!oldRelays) { snprintf(message, messageSize, "Insufficient free heap"); return false; }
-    memcpy(oldRelays, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    for (int i = 0; i < MAX_RELAYS; ++i) {
-        bool kept = false;
-        for (JsonObject r : relays) {
-            if (relayConfigs[i].pin == (uint8_t)(r["pin"] | 0)) { kept = true; break; }
-        }
-        if (!kept) {
-            for (uint8_t k = 0; k < 6; ++k) {
-                if (relayConfigs[i].pin == validPins[k]) {
-                    pinMode(relayConfigs[i].pin, OUTPUT);
-                    digitalWrite(relayConfigs[i].pin, relayConfigs[i].activeLow ? HIGH : LOW);
-                    break;
-                }
-            }
-        }
-    }
-    PinConfig oldPinConfig = pinConfig;
-    uint8_t oldCount = numRelays;
-    bool oldGlobal = relayActiveLow;
-    pinConfig.magic = PINS_MAGIC;
-    pinConfig.numRelays = (uint8_t)requested;
-    pinConfig.globalActiveLow = globalLow;
-    numRelays = (uint8_t)requested;
-    relayActiveLow = globalLow;
-    uint8_t idx = 0;
-    for (JsonObject r : relays) {
-        relayConfigs[idx].pin = (uint8_t)(r["pin"] | 0);
-        relayConfigs[idx].activeLow = r.containsKey("activeLow") ? (bool)r["activeLow"] : globalLow;
-        const char* name = r["name"];
-        if (name && *name) {
-            copyNameUtf8Safe(relayConfigs[idx].name, sizeof(relayConfigs[idx].name), name);
-        }
-        if (relayConfigs[idx].name[0] == '\0') snprintf(relayConfigs[idx].name, sizeof(relayConfigs[idx].name), "Relay %u", (unsigned)(idx + 1));
-        ++idx;
-    }
-    for (; idx < MAX_RELAYS; ++idx) {
-        if (idx >= requested) relayConfigs[idx].pin = 0xFF;
-    }
-    bool ok = saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
-    if (ok) ok = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    if (!ok) {
-        pinConfig = oldPinConfig;
-        numRelays = oldCount;
-        relayActiveLow = oldGlobal;
-        memcpy(relayConfigs, oldRelays, sizeof(RelayConfig) * MAX_RELAYS);
-        updateRelayPins();
-        free(oldRelays);
-        snprintf(message, messageSize, "Unable to save pin configuration");
-        return false;
-    }
-    free(oldRelays);
-    configDirty = false;
-    lastConfigSave = millis();
-    updateRelayPins();
-    snprintf(message, messageSize, "Pin configuration saved");
-    return true;
-}
-
-static bool mqttResetPinConfig(char* message, size_t messageSize) {
-    if (ESP.getFreeHeap() < 16000UL) {
-        snprintf(message, messageSize, "Insufficient free heap for pin reset");
-        return false;
-    }
-    if (!mqttPreflightFileWrites(3)) {
-        snprintf(message, messageSize, "Insufficient flash-write budget or free heap for pin reset");
-        return false;
-    }
-    RelayConfig* oldRelays = (RelayConfig*)malloc(sizeof(RelayConfig) * MAX_RELAYS);
-    if (!oldRelays) { snprintf(message, messageSize, "Insufficient free heap"); return false; }
-    memcpy(oldRelays, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    PinConfig oldPinConfig = pinConfig;
-    uint8_t oldCount = numRelays;
-    bool oldGlobal = relayActiveLow;
-    static const uint8_t defaultPins[] = {16, 14, 12, 13, 3, 1};
-    for (uint8_t i = 0; i < 6; ++i) {
-        relayConfigs[i].pin = defaultPins[i];
-        relayConfigs[i].activeLow = true;
-        if (relayConfigs[i].name[0] == '\0') snprintf(relayConfigs[i].name, sizeof(relayConfigs[i].name), "Relay %u", (unsigned)(i + 1));
-    }
-    for (uint8_t i = 6; i < MAX_RELAYS; ++i) {
-        memset(&relayConfigs[i], 0, sizeof(RelayConfig));
-        relayConfigs[i].pin = 0xFF;
-        relayConfigs[i].activeLow = true;
-    }
-    pinConfig.magic = PINS_MAGIC;
-    pinConfig.numRelays = 6;
-    pinConfig.globalActiveLow = true;
-    numRelays = 6;
-    relayActiveLow = true;
-    bool ok = saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
-    if (ok) ok = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-    if (ok) ok = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    if (!ok) {
-        pinConfig = oldPinConfig;
-        numRelays = oldCount;
-        relayActiveLow = oldGlobal;
-        memcpy(relayConfigs, oldRelays, sizeof(RelayConfig) * MAX_RELAYS);
-        updateRelayPins();
-        free(oldRelays);
-        snprintf(message, messageSize, "Unable to save default pin configuration");
-        return false;
-    }
-    free(oldRelays);
-    configDirty = false;
-    lastConfigSave = millis();
-    updateRelayPins();
-    snprintf(message, messageSize, "Pins reset to defaults");
-    return true;
-}
-
-static void mqttPublishRelaySnapshot(uint8_t relay, bool force) {
-    if (!mqttClient.connected() || relay >= numRelays || relay >= MAX_RELAYS) return;
-    RelayConfig& rc = relayConfigs[relay];
-    bool state = false;
-    if (rc.pin != 0xFF) {
-        state = digitalRead(rc.pin);
-        if (rc.activeLow) state = !state;
-    }
-    bool mode = rc.manualOverride;
-    uint32_t nameHash = mqttHashText(rc.name);
-    uint32_t scheduleHash = mqttHashSchedule(rc);
-    char suffix[96];
-    bool stateOk = true;
-    bool modeOk = true;
-    snprintf(suffix, sizeof(suffix), "state/relay/%u/state", (unsigned)(relay + 1));
-    if (force || !mqttCachedRelayValid[relay] || mqttCachedState[relay] != state) {
-        stateOk = mqttPublishText(suffix, state ? "ON" : "OFF", true);
-        if (stateOk) mqttCachedState[relay] = state;
-    }
-    snprintf(suffix, sizeof(suffix), "state/relay/%u/mode", (unsigned)(relay + 1));
-    if (force || !mqttCachedRelayValid[relay] || mqttCachedMode[relay] != mode) {
-        modeOk = mqttPublishText(suffix, mode ? "MANUAL" : "AUTO", true);
-        if (modeOk) mqttCachedMode[relay] = mode;
-    }
-    if (force || mqttCachedNameHash[relay] != nameHash) {
-        snprintf(suffix, sizeof(suffix), "state/relay/%u/name", (unsigned)(relay + 1));
-        if (mqttPublishText(suffix, rc.name, true)) mqttCachedNameHash[relay] = nameHash;
-    }
-    if (force || mqttCachedScheduleHash[relay] != scheduleHash) {
-        String out;
-        if (out.reserve(1400)) {
-            out = "{\"schedules\":[";
-            for (uint8_t s = 0; s < MQTT_SCHEDULES_PER_RELAY; ++s) {
-                if (s) out += ',';
-                out += "{\"startHour\":"; out += String(rc.schedule.startHour[s]);
-                out += ",\"startMinute\":"; out += String(rc.schedule.startMinute[s]);
-                out += ",\"startSecond\":"; out += String(rc.schedule.startSecond[s]);
-                out += ",\"stopHour\":"; out += String(rc.schedule.stopHour[s]);
-                out += ",\"stopMinute\":"; out += String(rc.schedule.stopMinute[s]);
-                out += ",\"stopSecond\":"; out += String(rc.schedule.stopSecond[s]);
-                out += ",\"enabled\":"; out += rc.schedule.enabled[s] ? "true" : "false";
-                out += ",\"days\":"; out += String(rc.schedule.days[s]);
-                out += ",\"monthDays\":"; out += String((unsigned long)rc.schedule.monthDays[s]);
-                out += ",\"monthMask\":"; out += String(rc.schedule.monthMask[s]);
-                out += '}';
-            }
-            out += "]}";
-            snprintf(suffix, sizeof(suffix), "state/relay/%u/schedule", (unsigned)(relay + 1));
-            if (mqttPublishText(suffix, out.c_str(), true)) mqttCachedScheduleHash[relay] = scheduleHash;
-        }
-    }
-    if (stateOk && modeOk) mqttCachedRelayValid[relay] = true;
-}
-
-void mqttPublishMetadata() {
-    if (!mqttClient.connected() || ESP.getFreeHeap() < MIN_HEAP_FOR_FULL_RESPONSE) return;
-    String out;
-    if (!out.reserve(1400)) return;
-    out = "{\"hostname\":\""; appendJsonEscaped(out, sysConfig.hostname);
-    out += "\",\"wifiConnected\":"; out += wifiConnected ? "true" : "false";
-    out += ",\"stationEnabled\":"; out += wifiStationEnabled ? "true" : "false";
-    out += ",\"ip\":\""; out += WiFi.localIP().toString();
-    out += "\",\"apIp\":\""; out += WiFi.softAPIP().toString();
-    out += "\",\"rssi\":"; out += String(wifiConnected ? (int)WiFi.RSSI() : 0);
-    out += ",\"freeHeap\":"; out += String(ESP.getFreeHeap());
-    out += ",\"uptimeSeconds\":"; out += String((unsigned long)(getUptimeMs64() / 1000ULL));
-    epoch64_t epoch = getCurrentEpoch();
-    char epochText[32];
-    if (epoch64IsValid(epoch)) snprintf(epochText, sizeof(epochText), "%lld", (long long)epoch);
-    else strcpy(epochText, "null");
-    out += ",\"epoch\":"; out += epochText;
-    out += ",\"rtcInitialized\":"; out += rtcInitialized ? "true" : "false";
-    out += ",\"ds3231Present\":"; out += ds3231Present ? "true" : "false";
-    out += ",\"mqttConnected\":"; out += mqttClient.connected() ? "true" : "false";
-    out += "}";
-    mqttPublishText("state/system", out.c_str(), true);
-
-    out = "{\"ssid\":\""; appendJsonEscaped(out, sysConfig.sta_ssid);
-    out += "\",\"connected\":"; out += wifiConnected ? "true" : "false";
-    out += ",\"stationEnabled\":"; out += wifiStationEnabled ? "true" : "false";
-    out += ",\"ip\":\""; out += WiFi.localIP().toString();
-    out += "\",\"rssi\":"; out += String(wifiConnected ? (int)WiFi.RSSI() : 0); out += '}';
-    mqttPublishText("state/wifi", out.c_str(), true);
-
-    out = "{\"ntpServer\":\""; appendJsonEscaped(out, sysConfig.ntp_server);
-    out += "\",\"gmtOffset\":"; out += String(sysConfig.gmt_offset);
-    out += ",\"daylightOffset\":"; out += String(sysConfig.daylight_offset);
-    out += ",\"syncHours\":"; out += String(extConfig.ntp_sync_hours);
-    out += ",\"epoch\":"; out += epochText; out += '}';
-    mqttPublishText("state/ntp", out.c_str(), true);
-
-    out = "{\"ssid\":\""; appendJsonEscaped(out, sysConfig.ap_ssid);
-    out += "\",\"channel\":"; out += String(extConfig.ap_channel);
-    out += ",\"hidden\":"; out += extConfig.ap_hidden ? "true" : "false";
-    out += ",\"hasPassword\":"; out += strlen(sysConfig.ap_password) ? "true" : "false"; out += '}';
-    mqttPublishText("state/ap", out.c_str(), true);
-
-    out = "{\"numRelays\":"; out += String(numRelays);
-    out += ",\"globalActiveLow\":"; out += relayActiveLow ? "true" : "false";
-    out += ",\"relays\":[";
-    int safeNum = numRelays > MAX_RELAYS ? MAX_RELAYS : numRelays;
-    for (int i = 0; i < safeNum; ++i) {
-        if (i) out += ',';
-        out += "{\"relay\":"; out += String(i + 1);
-        out += ",\"name\":\""; appendJsonEscaped(out, relayConfigs[i].name);
-        out += "\",\"pin\":"; out += String(relayConfigs[i].pin);
-        out += ",\"activeLow\":"; out += relayConfigs[i].activeLow ? "true" : "false"; out += '}';
-    }
-    out += "]}";
-    mqttPublishText("state/pins", out.c_str(), true);
-    mqttLastSystemPublish = millis();
-}
-
-static bool mqttCompleteWifiScan(const char* payload) {
-    if (!mqttPublishText("state/wifi/scan", payload, false)) return false;
-    WiFi.scanDelete();
-    scanResultCount = -1;
-    mqttScanPublishPending = false;
-    return true;
-}
-
-static void mqttPublishWifiScan() {
-    if (!mqttClient.connected() || scanResultCount < 0) return;
-    static const char EMPTY_SCAN[] = "{\"scanning\":false,\"networks\":[]}";
-    if (ESP.getFreeHeap() < MIN_HEAP_FOR_FULL_RESPONSE) {
-        mqttCompleteWifiScan(EMPTY_SCAN);
-        return;
-    }
-    DynamicJsonDocument doc(2048);
-    doc["scanning"] = false;
-    int count = scanResultCount;
-    if (count > 8) count = 8;
-    doc["totalFound"] = scanResultCount;
-    doc["truncated"] = scanResultCount > count;
-    JsonArray nets = doc.createNestedArray("networks");
-    for (int i = 0; i < count; ++i) {
-        JsonObject n = nets.createNestedObject();
-        n["ssid"] = WiFi.SSID(i);
-        n["rssi"] = WiFi.RSSI(i);
-        n["enc"] = (WiFi.encryptionType(i) != ENC_TYPE_NONE);
-    }
-    if (doc.overflowed()) {
-        mqttCompleteWifiScan(EMPTY_SCAN);
-        return;
-    }
-    String out;
-    if (!out.reserve(1900)) {
-        mqttCompleteWifiScan(EMPTY_SCAN);
-        return;
-    }
-    size_t jsonLength = serializeJson(doc, out);
-    char topic[MQTT_RX_TOPIC_MAX];
-    if (jsonLength == 0 || !mqttBuildTopic(topic, sizeof(topic), "state/wifi/scan") ||
-        jsonLength + strlen(topic) + 8 >= MQTT_PACKET_BUFFER) {
-        mqttCompleteWifiScan(EMPTY_SCAN);
-        return;
-    }
-    mqttCompleteWifiScan(out.c_str());
-}
-
-static bool mqttClearRetiredRelayTopics(uint8_t relayIndex) {
-    char suffix[96];
-    const char* fields[] = {"state", "mode", "name", "schedule"};
-    uint8_t relayNumber = (uint8_t)(relayIndex + 1);
-    for (uint8_t i = 0; i < 4; ++i) {
-        snprintf(suffix, sizeof(suffix), "state/relay/%u/%s", (unsigned)relayNumber, fields[i]);
-        if (!mqttPublishText(suffix, "", true)) return false;
-    }
-    return true;
-}
-
-void mqttPublishPeriodic() {
-    unsigned long now = millis();
-    if (scanInProgress && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
-        int completedCount = WiFi.scanComplete();
-        ++mqttWiFiScanGeneration;
-        scanInProgress = false;
-        scanResultCount = completedCount >= 0 ? completedCount : -1;
-    }
-    if (!mqttClient.connected()) return;
-    int safeNum = numRelays > MAX_RELAYS ? MAX_RELAYS : numRelays;
-    if (safeNum != mqttSnapshotRelayCount) {
-        if (safeNum < mqttSnapshotRelayCount || safeNum < mqttLastRelayCount) {
-            mqttClearRetiredRelays = true;
-            mqttSnapshotClearRelay = (uint8_t)safeNum;
-        } else if (mqttClearRetiredRelays && mqttSnapshotClearRelay < safeNum) {
-            mqttSnapshotClearRelay = (uint8_t)safeNum;
-        }
-        mqttSnapshotRelayCount = (uint8_t)safeNum;
-        mqttSnapshotRelay = 0;
-        mqttStatePublishPending = true;
-    }
-    if (mqttScanPublishPending && !scanInProgress && scanResultCount < 0) {
-        if (mqttPublishText("state/wifi/scan", "{\"scanning\":false,\"networks\":[]}", false)) {
-            WiFi.scanDelete();
-            mqttScanPublishPending = false;
-        }
-    }
-    if (mqttStatePublishPending && elapsedSince(mqttLastSnapshotStep) >= 120UL) {
-        mqttLastSnapshotStep = now;
-        if (mqttSnapshotRelay < safeNum) {
-            mqttPublishRelaySnapshot(mqttSnapshotRelay, true);
-            ++mqttSnapshotRelay;
-        } else if (mqttClearRetiredRelays) {
-            if (mqttSnapshotClearRelay < safeNum) mqttSnapshotClearRelay = (uint8_t)safeNum;
-            if (mqttSnapshotClearRelay < MAX_RELAYS) {
-                if (mqttClearRetiredRelayTopics(mqttSnapshotClearRelay)) ++mqttSnapshotClearRelay;
-            } else {
-                mqttClearRetiredRelays = false;
-            }
-        } else {
-            mqttPublishMetadata();
-            mqttStatePublishPending = false;
-            mqttLastRelayCount = (uint8_t)safeNum;
-            mqttSnapshotRelayCount = (uint8_t)safeNum;
-            mqttLastStatePoll = now;
-        }
-    }
-    if (elapsedSince(mqttLastStatePoll) >= MQTT_STATE_INTERVAL) {
-        mqttLastStatePoll = now;
-        for (int i = 0; i < safeNum; ++i) mqttPublishRelaySnapshot((uint8_t)i, false);
-    }
-    if (elapsedSince(mqttLastSystemPublish) >= MQTT_SYSTEM_INTERVAL) {
-        if (ESP.getFreeHeap() >= MIN_HEAP_FOR_FULL_RESPONSE) {
-            mqttPublishMetadata();
-        } else {
-            mqttLastSystemPublish = millis() - (MQTT_SYSTEM_INTERVAL - 5000UL);
-        }
-    }
-    if (mqttScanPublishPending && !scanInProgress && scanResultCount >= 0) mqttPublishWifiScan();
-}
-
-static bool mqttStartWifiScan(char* message, size_t messageSize) {
-    int priorScan = WiFi.scanComplete();
-    if (scanInProgress || priorScan == -1 || wcsState != WCS_IDLE) {
-        snprintf(message, messageSize, "WiFi scan or station connection is already in progress");
-        return false;
-    }
-    if (priorScan >= 0) WiFi.scanDelete();
-    scanInProgress = true;
-    scanResultCount = -1;
-    scanStartTime = millis();
-    mqttScanPublishPending = true;
-    uint16_t generation = ++mqttWiFiScanGeneration;
-    WiFi.scanNetworksAsync([generation](int n) {
-        if (mqttWiFiScanGeneration != generation) return;
-        scanResultCount = n;
-        scanInProgress = false;
-    }, false);
-    if (WiFi.scanComplete() == -2) {
-        ++mqttWiFiScanGeneration;
-        scanInProgress = false;
-        scanResultCount = -1;
-        mqttScanPublishPending = false;
-        snprintf(message, messageSize, "Unable to start WiFi scan");
-        return false;
-    }
-    snprintf(message, messageSize, "WiFi scan started");
-    return true;
-}
-
-static bool mqttStartRelayCommand(const char* path, const char* payload, char* message, size_t messageSize) {
-    if (strncmp(path, "relay/", 6) != 0) return false;
-    char* end = nullptr;
-    long relayNumber = strtol(path + 6, &end, 10);
-    if (end == path + 6 || relayNumber < 1 || relayNumber > numRelays || relayNumber > MAX_RELAYS || *end != '/') {
-        snprintf(message, messageSize, "Invalid relay topic");
-        return false;
-    }
-    uint8_t relay = (uint8_t)(relayNumber - 1);
-    if (relayConfigs[relay].pin == 0xFF) {
-        snprintf(message, messageSize, "Relay has no assigned GPIO pin");
-        return false;
-    }
-    const char* action = end + 1;
-    if (strcmp(action, "set") == 0) {
-        bool state;
-        if (mqttPayloadIs(payload, "ON") || mqttPayloadIs(payload, "1")) state = true;
-        else if (mqttPayloadIs(payload, "OFF") || mqttPayloadIs(payload, "0")) state = false;
-        else { snprintf(message, messageSize, "Expected ON or OFF"); return false; }
-        relayConfigs[relay].manualOverride = true;
-        relayConfigs[relay].manualState = state;
-        if (relayConfigs[relay].pin != 0xFF) digitalWrite(relayConfigs[relay].pin, relayConfigs[relay].activeLow ? !state : state);
-        markConfigDirty();
-        snprintf(message, messageSize, "Relay set to %s in manual mode", state ? "ON" : "OFF");
-        return true;
-    }
-    if (strcmp(action, "mode/set") == 0) {
-        if (mqttPayloadIs(payload, "AUTO")) {
-            relayConfigs[relay].manualOverride = false;
-            processRelaySchedules();
-            markConfigDirty();
-            snprintf(message, messageSize, "Automatic schedule resumed");
-            return true;
-        }
-        if (mqttPayloadIs(payload, "MANUAL")) {
-            bool state = false;
-            if (relayConfigs[relay].pin != 0xFF) {
-                state = digitalRead(relayConfigs[relay].pin);
-                if (relayConfigs[relay].activeLow) state = !state;
-            }
-            relayConfigs[relay].manualOverride = true;
-            relayConfigs[relay].manualState = state;
-            markConfigDirty();
-            snprintf(message, messageSize, "Manual mode enabled");
-            return true;
-        }
-        snprintf(message, messageSize, "Expected AUTO or MANUAL");
-        return false;
-    }
-    if (strcmp(action, "name/set") == 0) {
-        size_t n = strnlen(payload, sizeof(relayConfigs[relay].name));
-        if (n == 0 || n >= sizeof(relayConfigs[relay].name)) {
-            snprintf(message, messageSize, "Relay name must be 1-15 bytes");
-            return false;
-        }
-        bool content = false;
-        for (size_t i = 0; i < n; ++i) if (!isspace((unsigned char)payload[i])) { content = true; break; }
-        if (!content) { snprintf(message, messageSize, "Relay name cannot be blank"); return false; }
-        copyNameUtf8Safe(relayConfigs[relay].name, sizeof(relayConfigs[relay].name), payload);
-        markConfigDirty();
-        snprintf(message, messageSize, "Relay name saved");
-        return true;
-    }
-    if (strcmp(action, "schedule/set") == 0) {
-        return mqttSetRelaySchedule(relay, payload, message, messageSize);
-    }
-    snprintf(message, messageSize, "Unknown relay command");
-    return false;
-}
-
-void mqttProcessCommand() {
-    if (!mqttMessagePending) return;
-    mqttMessagePending = false;
-    char prefix[MQTT_RX_TOPIC_MAX];
-    int prefixLength = snprintf(prefix, sizeof(prefix), "%s/cmd/", mqttConfig.baseTopic);
-    if (prefixLength <= 0 || (size_t)prefixLength >= sizeof(prefix) ||
-        strncmp(mqttIncomingMessage.topic, prefix, (size_t)prefixLength) != 0) return;
-    const char* path = mqttIncomingMessage.topic + prefixLength;
-    char message[128];
-    message[0] = '\0';
-    bool isRelayBasic = false;
-    if (strncmp(path, "relay/", 6) == 0) {
-        const char* slash = strchr(path + 6, '/');
-        if (slash && (strcmp(slash + 1, "set") == 0 || strcmp(slash + 1, "mode/set") == 0)) isRelayBasic = true;
-    }
-    if (strcmp(path, "status/get") == 0 || strcmp(path, "system/get") == 0) isRelayBasic = true;
-    if (!isRelayBasic && !mqttConfig.remoteAdminEnabled) {
-        mqttPublishCommandResult(path, false, "Remote administration is disabled");
-        return;
-    }
-    bool ok = false;
-    if (strncmp(path, "relay/", 6) == 0) {
-        ok = mqttStartRelayCommand(path, mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "status/get") == 0 || strcmp(path, "system/get") == 0) {
-        mqttStatePublishPending = true;
-        mqttSnapshotRelay = 0;
-        ok = true;
-        snprintf(message, sizeof(message), "State snapshot requested");
-    } else if (strcmp(path, "time/set") == 0) {
-        char* end = nullptr;
-        long long value = strtoll(mqttIncomingMessage.payload, &end, 10);
-        while (end && *end && isspace((unsigned char)*end)) ++end;
-        if (!end || end == mqttIncomingMessage.payload || *end || value < EPOCH64_MIN_VALID || value > EPOCH64_APP_MAX) {
-            snprintf(message, sizeof(message), "Expected a valid Unix epoch in seconds");
-        } else {
-            syncInternalRTCFromBrowser((epoch64_t)value);
-            ok = true;
-            snprintf(message, sizeof(message), "Device time updated");
-        }
-    } else if (strcmp(path, "ntp/sync") == 0) {
-        if (!wifiConnected || !wifiStationEnabled || WiFi.status() != WL_CONNECTED) {
-            snprintf(message, sizeof(message), "WiFi station is not connected");
-        } else if (ntpState != NTP_IDLE) {
-            snprintf(message, sizeof(message), "NTP sync is already in progress");
-        } else {
-            tryNTPSync();
-            if (ntpState == NTP_REQUESTING) {
-                ok = true;
-                snprintf(message, sizeof(message), "NTP sync requested");
-            } else {
-                snprintf(message, sizeof(message), "NTP sync could not start");
-            }
-        }
-    } else if (strcmp(path, "ntp/config/set") == 0) {
-        ok = mqttSetNtpConfig(mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "wifi/station/set") == 0) {
-        if (mqttPayloadIs(mqttIncomingMessage.payload, "ON") || mqttPayloadIs(mqttIncomingMessage.payload, "ENABLE")) {
-            enableWiFiStation(); ok = true; snprintf(message, sizeof(message), "WiFi station enabled");
-        } else if (mqttPayloadIs(mqttIncomingMessage.payload, "OFF") || mqttPayloadIs(mqttIncomingMessage.payload, "DISABLE")) {
-            pendingStationDisable = true; pendingStationDisableAt = millis();
-            ok = true; snprintf(message, sizeof(message), "WiFi station disable scheduled");
-        } else snprintf(message, sizeof(message), "Expected ON/OFF or ENABLE/DISABLE");
-    } else if (strcmp(path, "wifi/config/set") == 0) {
-        ok = mqttSetWifiConfig(mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "wifi/scan") == 0) {
-        if (mqttPayloadIs(mqttIncomingMessage.payload, "SCAN")) ok = mqttStartWifiScan(message, sizeof(message));
-        else snprintf(message, sizeof(message), "Expected SCAN");
-    } else if (strcmp(path, "ap/config/set") == 0) {
-        ok = mqttSetApConfig(mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "system/hostname/set") == 0) {
-        ok = mqttSetHostname(mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "system/reconnect") == 0) {
-        if (!mqttPayloadIs(mqttIncomingMessage.payload, "RECONNECT")) snprintf(message, sizeof(message), "Expected RECONNECT");
-        else if (!wifiStationEnabled) snprintf(message, sizeof(message), "WiFi station is disabled");
-        else {
-            wifiConnected = false; mdnsStarted = false; wcsState = WCS_IDLE;
-            selfRecoveryState = SR_WIFI_RECONNECT;
-            ok = true; snprintf(message, sizeof(message), "WiFi reconnect requested");
-        }
-    } else if (strcmp(path, "system/factory-reset") == 0) {
-        if (!mqttPayloadIs(mqttIncomingMessage.payload, "RESET")) snprintf(message, sizeof(message), "Expected RESET");
-        else { performFactoryReset(); ok = true; snprintf(message, sizeof(message), "Factory reset started"); }
-    } else if (strcmp(path, "pins/config/set") == 0) {
-        ok = mqttSetPinConfig(mqttIncomingMessage.payload, message, sizeof(message));
-    } else if (strcmp(path, "pins/reset") == 0) {
-        if (!mqttPayloadIs(mqttIncomingMessage.payload, "RESET_PINS")) snprintf(message, sizeof(message), "Expected RESET_PINS");
-        else ok = mqttResetPinConfig(message, sizeof(message));
-    } else {
-        snprintf(message, sizeof(message), "Unknown MQTT command");
-    }
-    mqttPublishCommandResult(path, ok, message);
-    if (ok) {
-        mqttStatePublishPending = true;
-        mqttSnapshotRelay = 0;
-    }
-}
-
-static void mqttConnectedSetup() {
-    char subscribeTopic[MQTT_RX_TOPIC_MAX];
-    int n = snprintf(subscribeTopic, sizeof(subscribeTopic), "%s/cmd/#", mqttConfig.baseTopic);
-    if (n > 0 && (size_t)n < sizeof(subscribeTopic)) mqttClient.subscribe(subscribeTopic, mqttConfig.commandQos);
-    mqttPublishText("state/availability", "online", true);
-    mqttConnectedFlag = true;
-    mqttRetryDelay = MQTT_RECONNECT_MIN;
-    mqttSetError("connected");
-    mqttStatePublishPending = true;
-    mqttSnapshotRelay = 0;
-    mqttLastRelayCount = 0;
-    int safeNum = numRelays > MAX_RELAYS ? MAX_RELAYS : numRelays;
-    mqttSnapshotRelayCount = (uint8_t)safeNum;
-    mqttSnapshotClearRelay = (uint8_t)safeNum;
-    mqttClearRetiredRelays = true;
-    memset(mqttCachedRelayValid, 0, sizeof(mqttCachedRelayValid));
-    memset(mqttCachedNameHash, 0, sizeof(mqttCachedNameHash));
-    memset(mqttCachedScheduleHash, 0, sizeof(mqttCachedScheduleHash));
-    mqttLastSnapshotStep = millis() - 120UL;
-    mqttLastSystemPublish = millis();
-}
-
-void mqttService() {
-    bool stationReady = mqttConfig.enabled && mqttConfig.host[0] && wifiStationEnabled &&
-                        wifiConnected && WiFi.status() == WL_CONNECTED;
-    if (!stationReady) {
-        mqttWasStationReady = false;
-        if (mqttClient.connected()) {
-            mqttPublishText("state/availability", "offline", true);
-            mqttClient.disconnect();
-        }
-        mqttConnectedFlag = false;
-        if (!mqttConfig.enabled) mqttSetError("MQTT disabled");
-        else if (!mqttConfig.host[0]) mqttSetError("Broker host not configured");
-        else if (!wifiStationEnabled) mqttSetError("WiFi station disabled");
-        else mqttSetError("Waiting for WiFi station connection");
-        return;
-    }
-    if (!mqttWasStationReady) {
-        mqttWasStationReady = true;
-        mqttRetryDelay = MQTT_RECONNECT_MIN;
-        mqttLastAttempt = 0;
-    }
-    if (mqttConfig.useTLS && !mqttClient.connected() &&
-        strcmp(mqttLastError, "TLS requires a valid device time") == 0) {
-        epoch64_t currentEpoch = getCurrentEpoch();
-        if (currentEpoch >= EPOCH64_RTC_MIN && currentEpoch <= EPOCH64_APP_MAX) {
-            mqttRetryDelay = MQTT_RECONNECT_MIN;
-            mqttLastAttempt = 0;
-        }
-    }
-    if (!mqttTransportReady && ESP.getFreeHeap() >= 6000UL) {
-        mqttTransportReady = mqttClient.setBufferSize(MQTT_PACKET_BUFFER);
-    }
-    if (!mqttTransportReady) {
-        mqttSetError("MQTT packet buffer unavailable");
-        return;
-    }
-    if (mqttClient.connected()) {
-        mqttClient.loop();
-        if (mqttClient.connected()) {
-            if (!mqttConnectedFlag) mqttConnectedSetup();
-            mqttConnectedFlag = true;
-            return;
-        }
-        mqttConnectedFlag = false;
-        mqttLastAttempt = millis();
-        if (mqttRetryDelay < MQTT_RECONNECT_MAX) mqttRetryDelay = min((unsigned long)MQTT_RECONNECT_MAX, mqttRetryDelay * 2UL);
-        snprintf(mqttLastError, sizeof(mqttLastError), "Connection lost; retry in %lu ms", mqttRetryDelay);
-    }
-    if (elapsedSince(mqttLastAttempt) < mqttRetryDelay) return;
-    if (mqttConfig.useTLS && ESP.getFreeHeap() < MQTT_TLS_MIN_HEAP) {
-        mqttSetError("TLS deferred: insufficient free heap");
-        mqttLastAttempt = millis();
-        return;
-    }
-    mqttLastAttempt = millis();
-    if (!mqttBuildTopic(mqttAvailabilityTopic, sizeof(mqttAvailabilityTopic), "state/availability")) {
-        mqttSetError("Invalid MQTT availability topic");
-        return;
-    }
-    if (!mqttPrepareTransport()) {
-        if (mqttRetryDelay < MQTT_RECONNECT_MAX) mqttRetryDelay = min((unsigned long)MQTT_RECONNECT_MAX, mqttRetryDelay * 2UL);
-        return;
-    }
-    bool connected = false;
-    if (mqttConfig.username[0]) {
-        const char* password = mqttConfig.password[0] ? mqttConfig.password : nullptr;
-        connected = mqttClient.connect(mqttConfig.clientId, mqttConfig.username, password,
-                                       mqttAvailabilityTopic, mqttConfig.commandQos, true, "offline");
-    } else {
-        connected = mqttClient.connect(mqttConfig.clientId, mqttAvailabilityTopic,
-                                       mqttConfig.commandQos, true, "offline");
-    }
-    if (connected) {
-        mqttConnectedSetup();
-    } else {
-        mqttConnectedFlag = false;
-        snprintf(mqttLastError, sizeof(mqttLastError), "Broker connection failed (state %d)", mqttClient.state());
-        if (mqttRetryDelay < MQTT_RECONNECT_MAX) mqttRetryDelay = min((unsigned long)MQTT_RECONNECT_MAX, mqttRetryDelay * 2UL);
-    }
-}
-
-const char mqtt_html[] PROGMEM = R"raw(<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MQTT</title>
-<link rel="stylesheet" href="/style.css"></head><body>
-<header><nav>
-<a href="/">Relays</a><a href="/wifi">WiFi</a><a href="/ntp">Time</a><a href="/ap">AP</a><a href="/pins">Pins</a><a href="/system">System</a><a href="/mqtt" class="cur">MQTT</a>
-</nav><div class="hdr-r"><span class="dot wd"></span><span class="dot nd"></span>&nbsp;<span id="day">---</span>&nbsp;<span id="date">--/--/----</span>&nbsp;<span id="clk">--:--:--</span></div></header>
-<main>
-<p class="ptitle">Generic MQTT</p>
-<div class="card fcrd">
-<div class="alert ai" id="mqttStatus">Loading MQTT status...</div>
-<div class="fg"><label><input type="checkbox" id="enabled"> Enable MQTT</label></div>
-<div class="fg"><label>Broker host or IP</label><input type="text" id="host" maxlength="63" placeholder="192.168.1.10 or broker.example.com"></div>
-<div class="fg"><label>Port</label><input type="number" id="port" min="1" max="65535" value="1883"></div>
-<div class="fg"><label>Username</label><input type="text" id="username" maxlength="31" autocomplete="off"></div>
-<div class="fg"><label>Password</label><input type="password" id="password" maxlength="63" autocomplete="new-password" placeholder="Leave blank to keep saved password"><small>Password authentication requires a username; clear the saved password for username-only authentication.</small></div>
-<div class="fg"><label><input type="checkbox" id="clearPassword"> Clear saved password</label></div>
-<div class="fg"><label>Base topic</label><input type="text" id="baseTopic" maxlength="63" placeholder="esp8266relay"><small>Letters, numbers, slash, underscore, and hyphen only. Do not include + or #.</small></div>
-<div class="fg"><label>Client ID</label><input type="text" id="clientId" maxlength="31"></div>
-<div class="fg"><label>Command subscription QoS</label><select id="qos"><option value="0">QoS 0</option><option value="1">QoS 1</option></select><small>PubSubClient publishes outgoing state at QoS 0.</small></div>
-<div class="fg"><label><input type="checkbox" id="useTLS"> Use TLS</label><small>TLS uses BearSSL and requires a valid device clock and a PEM root CA below. TLS may require more free heap.</small></div>
-<div class="fg"><label>Root CA certificate (PEM)</label><textarea id="rootCA" rows="8" maxlength="2047" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"></textarea><small id="caStatus">Maximum 2047 bytes.</small></div>
-<div class="fg"><label><input type="checkbox" id="clearRootCA"> Clear saved root CA</label></div>
-<div class="fg"><label><input type="checkbox" id="remoteAdmin"> Allow MQTT administrative commands</label><small>Allows MQTT commands to change schedules, WiFi/AP settings, GPIO pins, time, hostname, and factory-reset the device. Keep disabled unless needed and use broker ACLs.</small></div>
-<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn bsave" onclick="saveMqtt()">Save MQTT Settings</button><button class="btn bscan" onclick="refreshMqtt()">Refresh Status</button></div>
-<div class="card" style="margin-top:14px"><strong>Topics</strong><p style="font-size:12px;line-height:1.6;margin-top:8px">Commands are under <code>&lt;base&gt;/cmd/</code>. Device state is under <code>&lt;base&gt;/state/</code>. Relay commands use one-based relay numbers. Do not retain command messages.</p></div>
-</div>
-</main><div id="toast"></div>
-<script>
-function toast(m,ok=true){const t=document.getElementById('toast');t.textContent=m;t.className='show '+(ok?'ok':'er');clearTimeout(t._t);t._t=setTimeout(()=>t.className='',3000);}
-function tick(){fetch('/api/time').then(r=>r.json()).then(d=>{document.getElementById('clk').textContent=d.time||'--:--:--';var e=document.getElementById('day');if(e)e.textContent=d.day||'---';e=document.getElementById('date');if(e)e.textContent=d.date||'--/--/----';const w=document.querySelector('.wd'),n=document.querySelector('.nd');if(w)w.className='dot wd '+(d.wifi?'g':'r');if(n)n.className='dot nd '+(d.ntp?'g':'y');}).catch(()=>{});}
-setInterval(tick,1000);tick();
-function refreshMqtt(){fetch('/api/mqtt').then(r=>r.json()).then(d=>{
-  document.getElementById('enabled').checked=!!d.enabled;document.getElementById('host').value=d.host||'';document.getElementById('port').value=d.port||1883;
-  document.getElementById('username').value=d.username||'';document.getElementById('baseTopic').value=d.baseTopic||'';document.getElementById('clientId').value=d.clientId||'';
-  document.getElementById('qos').value=String(d.commandQos||0);document.getElementById('useTLS').checked=!!d.useTLS;document.getElementById('remoteAdmin').checked=!!d.remoteAdminEnabled;
-  document.getElementById('caStatus').textContent=d.hasRootCA?'A root CA is saved. Paste a replacement or check Clear saved root CA.':'No root CA saved.';
-  const s=document.getElementById('mqttStatus');s.textContent=d.connected?'Connected to broker':'MQTT '+(d.enabled?'disconnected':'disabled')+(d.lastError?': '+d.lastError:'');s.className='alert '+(d.connected?'as':'aw');
-}).catch(()=>{document.getElementById('mqttStatus').textContent='Unable to read MQTT status';});}
-function saveMqtt(){
-  const body={enabled:document.getElementById('enabled').checked,host:document.getElementById('host').value.trim(),port:parseInt(document.getElementById('port').value),username:document.getElementById('username').value,
-    password:document.getElementById('password').value,clearPassword:document.getElementById('clearPassword').checked,baseTopic:document.getElementById('baseTopic').value.trim(),clientId:document.getElementById('clientId').value.trim(),commandQos:parseInt(document.getElementById('qos').value),useTLS:document.getElementById('useTLS').checked,
-    rootCA:document.getElementById('rootCA').value,clearRootCA:document.getElementById('clearRootCA').checked,remoteAdminEnabled:document.getElementById('remoteAdmin').checked};
-  fetch('/api/mqtt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json()).then(d=>{if(d.success){toast('MQTT settings saved');document.getElementById('password').value='';document.getElementById('rootCA').value='';document.getElementById('clearPassword').checked=false;document.getElementById('clearRootCA').checked=false;setTimeout(refreshMqtt,800);}else toast('Save failed: '+(d.error||'unknown'),false);}).catch(()=>toast('Error saving MQTT settings',false));
-}
-refreshMqtt();
-</script></body></html>)raw";
-
-void handleMqttPage() {
-    if (!checkPageRateLimit()) { server.send(429, "text/plain", "Too Many Requests"); return; }
-    server.send_P(200, "text/html", mqtt_html);
-}
-
-void handleGetMqtt() {
-    if (!checkApiRateLimit()) { server.send(429, "application/json", "{\"error\":\"Too many requests\"}"); return; }
-    DynamicJsonDocument doc(768);
-    doc["enabled"] = mqttConfig.enabled;
-    doc["host"] = mqttConfig.host;
-    doc["port"] = mqttConfig.port;
-    doc["username"] = mqttConfig.username;
-    doc["baseTopic"] = mqttConfig.baseTopic;
-    doc["clientId"] = mqttConfig.clientId;
-    doc["commandQos"] = mqttConfig.commandQos;
-    doc["useTLS"] = mqttConfig.useTLS;
-    doc["remoteAdminEnabled"] = mqttConfig.remoteAdminEnabled;
-    doc["hasPassword"] = mqttConfig.password[0] != '\0';
-    doc["hasRootCA"] = mqttConfig.rootCA[0] != '\0';
-    doc["connected"] = mqttClient.connected();
-    doc["lastError"] = mqttLastError;
-    String response;
-    response.reserve(768);
-    serializeJson(doc, response);
-    server.send(200, "application/json", response);
-}
-
-void handleSaveMqtt() {
-    if (!checkApiRateLimit()) { server.send(429, "application/json", "{\"success\":false}"); return; }
-    if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing body\"}"); return; }
-    if (ESP.getFreeHeap() < 18000UL) { server.send(503, "application/json", "{\"success\":false,\"error\":\"Low memory\"}"); return; }
-    DynamicJsonDocument doc(4096);
-    DeserializationError err = deserializeJson(doc, server.arg("plain"));
-    if (err) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}"); return; }
-    MqttConfig* next = (MqttConfig*)malloc(sizeof(MqttConfig));
-    if (!next) { server.send(503, "application/json", "{\"success\":false,\"error\":\"Low memory\"}"); return; }
-    memcpy(next, &mqttConfig, sizeof(MqttConfig));
-    next->enabled = doc["enabled"] | false;
-    next->remoteAdminEnabled = doc["remoteAdminEnabled"] | false;
-    next->useTLS = doc["useTLS"] | false;
-    const char* host = doc["host"] | next->host;
-    const char* username = doc["username"] | next->username;
-    const char* baseTopic = doc["baseTopic"] | next->baseTopic;
-    const char* clientId = doc["clientId"] | next->clientId;
-    long port = doc["port"] | (long)next->port;
-    int qos = doc["commandQos"] | (int)next->commandQos;
-    bool clearPassword = doc["clearPassword"] | false;
-    bool clearRootCA = doc["clearRootCA"] | false;
-    const char* password = doc["password"];
-    const char* rootCA = doc["rootCA"];
-    char error[128] = "";
-    if (!mqttValidBrokerHost(host) || (next->enabled && strlen(host) == 0)) snprintf(error, sizeof(error), "Broker host is invalid");
-    else if (port < 1 || port > 65535) snprintf(error, sizeof(error), "Broker port must be 1-65535");
-    else if (!username || strlen(username) >= sizeof(next->username)) snprintf(error, sizeof(error), "Username is too long");
-    else if (!baseTopic || strlen(baseTopic) >= sizeof(next->baseTopic) || !mqttValidBaseTopic(baseTopic)) snprintf(error, sizeof(error), "Base topic contains invalid characters");
-    else if (!clientId || strlen(clientId) >= sizeof(next->clientId) || !mqttValidClientId(clientId)) snprintf(error, sizeof(error), "Client ID contains invalid characters");
-    else if (qos < 0 || qos > 1) snprintf(error, sizeof(error), "Command QoS must be 0 or 1");
-    else if (password && strlen(password) >= sizeof(next->password)) snprintf(error, sizeof(error), "Password is too long");
-    else if (rootCA && strlen(rootCA) >= sizeof(next->rootCA)) snprintf(error, sizeof(error), "Root CA exceeds 2047 bytes");
-    if (error[0]) { free(next); server.send(400, "application/json", String("{\"success\":false,\"error\":\"") + error + "\"}"); return; }
-    strncpy(next->host, host, sizeof(next->host) - 1); next->host[sizeof(next->host) - 1] = '\0';
-    strncpy(next->username, username, sizeof(next->username) - 1); next->username[sizeof(next->username) - 1] = '\0';
-    strncpy(next->baseTopic, baseTopic, sizeof(next->baseTopic) - 1); next->baseTopic[sizeof(next->baseTopic) - 1] = '\0';
-    strncpy(next->clientId, clientId, sizeof(next->clientId) - 1); next->clientId[sizeof(next->clientId) - 1] = '\0';
-    next->port = (uint16_t)port;
-    next->commandQos = (uint8_t)qos;
-    if (clearPassword) next->password[0] = '\0';
-    else if (password && *password) { strncpy(next->password, password, sizeof(next->password) - 1); next->password[sizeof(next->password) - 1] = '\0'; }
-    if (next->username[0] == '\0') next->password[0] = '\0';
-    if (clearRootCA) next->rootCA[0] = '\0';
-    else if (rootCA && *rootCA) { strncpy(next->rootCA, rootCA, sizeof(next->rootCA) - 1); next->rootCA[sizeof(next->rootCA) - 1] = '\0'; }
-    if (next->useTLS && next->rootCA[0] == '\0') {
-        free(next);
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"TLS requires a PEM root CA certificate\"}");
-        return;
-    }
-    next->magic = MQTT_CONFIG_MAGIC;
-    next->version = MQTT_CONFIG_VERSION;
-    bool saved = saveMqttConfig(next);
-    if (!saved) {
-        free(next);
-        server.send(500, "application/json", "{\"success\":false,\"error\":\"Unable to save MQTT settings (flash or memory limit)\"}");
-        return;
-    }
-    if (mqttClient.connected()) {
-        mqttPublishText("state/availability", "offline", true);
-        mqttClient.disconnect();
-    }
-    memcpy(&mqttConfig, next, sizeof(MqttConfig));
-    free(next);
-    requestMqttReconfigure();
-    server.send(200, "application/json", "{\"success\":true}");
-}
-
 // =============================================================================
 //  DS3231 Functions
 // =============================================================================
@@ -3623,10 +2511,9 @@ void initDS3231() {
     if (rtc.begin()) {
         ds3231Present = true;       
         if (rtc.lostPower()) {
-            rtcInitialized = false;
-            internalEpoch = 0;
-            rtc.adjust(DateTime((uint32_t)EPOCH64_APP_MIN));
+            ds3231NeedsSet = true;
         } else {
+            ds3231NeedsSet = false;
             syncFromDS3231();
         }
     } else {
@@ -3634,7 +2521,7 @@ void initDS3231() {
     }
 }
 void syncFromDS3231() {
-    if (!ds3231Present) return;    
+    if (!ds3231Present || ds3231NeedsSet) return;    
     static uint8_t rtcBadReadCount = 0;
     static unsigned long lastHealthProbe = 0;
     DateTime now = rtc.now();
@@ -3643,15 +2530,13 @@ void syncFromDS3231() {
             ds3231Present = false;
             rtcBadReadCount = 0;
         }
-        rtcInitialized = false;
         return;
     }
     rtcBadReadCount = 0;
     if (elapsedSince(lastHealthProbe) >= 600000UL) {
         lastHealthProbe = millis();
         if (rtc.lostPower()) {
-            rtcInitialized = false;
-            internalEpoch = 0;
+            ds3231NeedsSet = true;
             return;
         }
     }
@@ -3659,7 +2544,7 @@ void syncFromDS3231() {
     epoch64_t ds3231Epoch = (epoch64_t)rtcRaw;    
     if (ds3231Epoch < EPOCH64_RTC_MIN || ds3231Epoch > EPOCH64_NTP_MAX) return;    
     unsigned long nowMs = millis();    
-    if (rtcInitialized && internalEpoch > 0) {
+    if (rtcInitialized && internalEpoch > 0 && !rtcFromFlashOnly) {
         epoch64_t internalNow = getCurrentEpoch();
         int64_t delta = (int64_t)(ds3231Epoch - internalNow);
         int64_t window = (int64_t)extConfig.ntp_sync_hours * 3600LL;
@@ -3675,15 +2560,19 @@ void syncFromDS3231() {
     }    
     internalEpoch = ds3231Epoch;
     internalMillisAtLastSync = nowMs;
+    internalSyncUptime64 = getUptimeMs64();
     rtcInitialized = true;
+    rtcFromFlashOnly = false;
+    pendingNtpJumpEpoch = 0;
     lastDS3231SyncEpoch = ds3231Epoch;
     lastDS3231Sync = nowMs;
+    lastDS3231SyncUptime64 = getUptimeMs64();
 }
 void syncToDS3231(epoch64_t epoch) {
     if (!ds3231Present) return;
     if (epoch < EPOCH64_APP_MIN || epoch > EPOCH64_APP_MAX) return;
-    uint32_t clamped = (epoch > (epoch64_t)4102444800LL)
-        ? (uint32_t)4102444800UL
+    uint32_t clamped = (epoch > (epoch64_t)4102444799LL)
+        ? (uint32_t)4102444799UL
         : (uint32_t)epoch;
     rtc.adjust(DateTime(clamped));
     static uint8_t writeFailCount = 0;
@@ -3696,6 +2585,7 @@ void syncToDS3231(epoch64_t epoch) {
         }
     } else {
         writeFailCount = 0;
+        ds3231NeedsSet = false;
     }
 }
 
@@ -3707,35 +2597,35 @@ void updateCrystalCalibration(epoch64_t measuredEpoch, unsigned long measuredMs,
     unsigned long elapsedMs = (measuredMs >= previousMs) ? 
         (measuredMs - previousMs) : (0xFFFFFFFFUL - previousMs) + measuredMs + 1UL;    
     if (elapsedMs + 1000UL < CRYSTAL_CALIBRATION_MIN_INTERVAL) return;    
-    int64_t expectedElapsed = (int64_t)(elapsedMs / 1000UL);
+    double expectedSeconds = (double)elapsedMs / 1000.0;
     int64_t actualElapsed   = (int64_t)(measuredEpoch - previousEpoch);    
-    if (actualElapsed <= 0 || expectedElapsed <= 0) return;
-    int64_t diffElapsed = actualElapsed - expectedElapsed;
-    if (diffElapsed < 0) diffElapsed = -diffElapsed;
-    if (diffElapsed > (expectedElapsed / 10LL)) return;    
+    if (actualElapsed <= 0 || expectedSeconds <= 0.0) return;
     double actualSeconds   = (double)actualElapsed;
-    double expectedSeconds = (double)expectedElapsed;
+    double diffSeconds = fabs(actualSeconds - expectedSeconds);
+    if (diffSeconds > (expectedSeconds * 0.1)) return;    
     double measuredRate = actualSeconds / expectedSeconds;    
     if (measuredRate > 0.9 && measuredRate < 1.1) {
         double newPPM = ((actualSeconds - expectedSeconds) / expectedSeconds) * 1000000.0;        
-        if (newPPM > -50 && newPPM < 50) {
+        if (newPPM > -50.0 && newPPM < 50.0) {
+            float newPpmF = (float)newPPM;
+            float rateF = (float)measuredRate;
             if (crystalCalibrated) {
-                crystalDriftPPM = crystalDriftPPM * 0.9f + newPPM * 0.1f;
+                crystalDriftPPM = crystalDriftPPM * 0.9f + newPpmF * 0.1f;
             } else {
-                crystalDriftPPM = crystalDriftPPM * 0.5f + newPPM * 0.5f;
+                crystalDriftPPM = crystalDriftPPM * 0.5f + newPpmF * 0.5f;
                 crystalCalibrated = true;
             }            
-            if (crystalDriftPPM < -50) crystalDriftPPM = -50;
-            if (crystalDriftPPM > 50) crystalDriftPPM = 50;
-        }        
-        if (ntpSyncCount < 10) {
-            driftCompensation = driftCompensation * 0.5f + measuredRate * 0.5f;
-        } else {
-            driftCompensation = driftCompensation * 0.95f + measuredRate * 0.05f;
+            if (crystalDriftPPM < -50.0f) crystalDriftPPM = -50.0f;
+            if (crystalDriftPPM > 50.0f) crystalDriftPPM = 50.0f;
+            if (ntpSyncCount < 10) {
+                driftCompensation = driftCompensation * 0.5f + rateF * 0.5f;
+            } else {
+                driftCompensation = driftCompensation * 0.95f + rateF * 0.05f;
+            }
+            ntpSyncCount = min(ntpSyncCount + 1, 1000);        
+            if (driftCompensation < 0.995f) driftCompensation = 0.995f;
+            if (driftCompensation > 1.005f) driftCompensation = 1.005f;
         }
-        ntpSyncCount = min(ntpSyncCount + 1, 1000);        
-        if (driftCompensation < 0.995f) driftCompensation = 0.995f;
-        if (driftCompensation > 1.005f) driftCompensation = 1.005f;
     }
 }
 
@@ -3747,29 +2637,37 @@ void enableWiFiStation() {
     wifiStationEnabled = true;
     pendingStationDisable = false;
     sysConfig.wifi_station_enabled = true;
-    markConfigDirty();    
+    markSysConfigDirty();    
     if (strlen(sysConfig.sta_ssid) > 0) {
-        WiFi.mode(WIFI_AP_STA);
-        WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
-        wcsState = WCS_PENDING;
-        wcsStart = millis();
-        wifiReconnectAttempts = 0;
-        reconnectCountThisHour = 0;
-        wifiGiveUpUntil = 0;
+        pendingStationEnable = true;
+        pendingStationEnableAt = millis();
     }
 }
 void disableWiFiStation() {
-    if (!wifiStationEnabled) return;
-    shutdownMqtt();
+    WiFiMode_t curMode = WiFi.getMode();
+    if (!wifiStationApplied && curMode == WIFI_AP && !wifiConnected && wcsState == WCS_IDLE) {
+        sysConfig.wifi_station_enabled = false;
+        wifiStationEnabled = false;
+        return;
+    }
+    wifiStationApplied = false;
     wifiStationEnabled = false;
     sysConfig.wifi_station_enabled = false;
+    pendingWiFiReconnect = false;
+    pendingWiFiBegin = false;
+    pendingStationEnable = false;
+    scanEnabledStaTemp = false;
     wifiConnected = false;
+    if (MDNS.isRunning()) MDNS.end();
     mdnsStarted = false;
     wcsState = WCS_IDLE;
     wifiReconnectAttempts = 0;
     persistentDisconnectTime = 0;
     networkHealingInProgress = false;
-    ntpFailCount = 0;    
+    whState = WH_IDLE;
+    ntpState = NTP_IDLE;
+    ntpFailCount = 0;
+    if (mqttClient.connected()) mqttTransport.stop();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);    
     uint8_t ch = extConfig.ap_channel;
@@ -3780,7 +2678,7 @@ void disableWiFiStation() {
     else
         WiFi.softAP(sysConfig.ap_ssid, nullptr, ch, hidden);
     
-    markConfigDirty();
+    markSysConfigDirty();
 }
 // =============================================================================
 //  Self-Healing Functions
@@ -3798,7 +2696,23 @@ void emergencyHeapRecovery() {
             yield();
         }
         if (WiFi.status() != WL_CONNECTED) {
+            wifiConnected = false;
+            if (MDNS.isRunning()) MDNS.end();
+            mdnsStarted = false;
+            wcsState = WCS_IDLE;
+            networkHealingInProgress = false;
+            whState = WH_IDLE;
+            pendingWiFiBegin = false;
+            wifiStationApplied = false;
+            if (mqttClient.connected()) mqttTransport.stop();
             WiFi.mode(WIFI_AP);
+            uint8_t ch = extConfig.ap_channel;
+            if (ch < 1 || ch > 13) ch = 6;
+            uint8_t hidden = extConfig.ap_hidden ? 1 : 0;
+            if (strlen(sysConfig.ap_password) > 0)
+                WiFi.softAP(sysConfig.ap_ssid, sysConfig.ap_password, ch, hidden);
+            else
+                WiFi.softAP(sysConfig.ap_ssid, nullptr, ch, hidden);
         }        
         setupWebServer();
         dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());        
@@ -3818,6 +2732,8 @@ void monitorHeapHealth() {
         if (wifiConnected) {
             WiFi.setSleepMode(WIFI_MODEM_SLEEP);
         }
+    } else if (freeHeap >= CRITICAL_HEAP_THRESHOLD + 4096U && wifiConnected) {
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
     }
 }
 void checkWiFiStability() {
@@ -3836,9 +2752,15 @@ void checkWiFiStability() {
     if (ip.toString() == "0.0.0.0" || ip.toString() == "(IP unset)") {
         needsReconnect = true;
     }
-    if (needsReconnect) {
+    if (needsReconnect && strlen(sysConfig.sta_ssid) > 0 && wcsState == WCS_IDLE && !scanInProgress) {
+        wifiConnected = false;
+        if (MDNS.isRunning()) MDNS.end();
+        mdnsStarted = false;
+        if (mqttClient.connected()) mqttTransport.stop();
         WiFi.disconnect(false);
         delay(500);
+        WiFi.mode(WIFI_AP_STA);
+        wifiStationApplied = true;
         WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
         wcsState = WCS_PENDING;
         wcsStart = millis();
@@ -3846,12 +2768,24 @@ void checkWiFiStability() {
 }
 void performDeepHeal() {
     deepHealInProgress = true;    
+    if (mqttClient.connected()) mqttTransport.stop();
+    if (MDNS.isRunning()) MDNS.end();
+    mdnsStarted = false;
+    wifiConnected = false;
+    wcsState = WCS_IDLE;
+    networkHealingInProgress = false;
+    whState = WH_IDLE;
+    pendingWiFiBegin = false;
     WiFi.disconnect(true);
     delay(1000);    
     if (strlen(sysConfig.sta_ssid) > 0 && wifiStationEnabled) {
         WiFi.mode(WIFI_AP_STA);
+        wifiStationApplied = true;
         WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
+        wcsState = WCS_PENDING;
+        wcsStart = millis();
     } else {
+        wifiStationApplied = false;
         WiFi.mode(WIFI_AP);
     }
     {
@@ -3887,23 +2821,26 @@ void performDeepHeal() {
 }
 void selfRecoveryDeepHeal() {
     performDeepHeal();
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_DEEP_HEAL) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryWifiReconnect() {
-    if (wifiConnected || !wifiStationEnabled) {
-        selfRecoveryState = SR_IDLE;
+    if ((wifiConnected && WiFi.status() == WL_CONNECTED) || !wifiStationEnabled || scanInProgress) {
+        if (selfRecoveryState == SR_WIFI_RECONNECT) selfRecoveryState = SR_IDLE;
         return;
-    }    
+    }
+    wifiConnected = false;
+    if (MDNS.isRunning()) MDNS.end();
+    mdnsStarted = false;
     WiFiMode_t currentMode = WiFi.getMode();    
     if (strlen(sysConfig.sta_ssid) > 0) {
         if (currentMode == WIFI_AP) {
             WiFi.mode(WIFI_AP_STA);
-        }        
+        }
+        wifiStationApplied = true;
         WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
         wcsState = WCS_PENDING;
         wcsStart = millis();
         wifiReconnectAttempts = 0;
-        reconnectCountThisHour = 0;
     }    
     if (WiFi.softAPgetStationNum() == 0) {
         uint8_t ch = extConfig.ap_channel;
@@ -3915,12 +2852,13 @@ void selfRecoveryWifiReconnect() {
             WiFi.softAP(sysConfig.ap_ssid, nullptr, ch, hidden);
     }    
     networkHealingInProgress = false;
-    selfRecoveryState = SR_IDLE;
+    whState = WH_IDLE;
+    if (selfRecoveryState == SR_WIFI_RECONNECT) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryWebServer() {
     unsigned long now = millis();
     if (elapsedSince(lastWebServerRecovery) < WEB_SERVER_RECOVERY_INTERVAL) {
-        selfRecoveryState = SR_IDLE;
+        if (selfRecoveryState == SR_WEB_SERVER_RECOVER) selfRecoveryState = SR_IDLE;
         return;
     }
     lastWebServerRecovery = now;    
@@ -3928,13 +2866,13 @@ void selfRecoveryWebServer() {
     server.close();  
     delay(50);
     setupWebServer();
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_WEB_SERVER_RECOVER) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryDNS() {
     dnsServer.stop();
     delay(50);
     dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_DNS_RECOVER) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryRTC() {
     if (ds3231Present) {
@@ -3945,9 +2883,9 @@ void selfRecoveryRTC() {
     }
     if (!rtcInitialized && internalEpoch > 0) {
         internalMillisAtLastSync = millis();
+        internalSyncUptime64 = getUptimeMs64();
     }
-    ntpFailCount = 0;
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_RTC_RECOVER) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryMemoryCleanup() {
     ESP.resetFreeContStack();    
@@ -3964,17 +2902,19 @@ void selfRecoveryMemoryCleanup() {
         delay(10);
         WiFi.setSleepMode(WIFI_NONE_SLEEP);
     }
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_MEMORY_CLEANUP) selfRecoveryState = SR_IDLE;
 }
 void selfRecoveryNetworkHeal() {
     if (!networkHealingInProgress) {
         networkHealingInProgress = true;
-        if (!wifiConnected && wifiStationEnabled && strlen(sysConfig.sta_ssid) > 0) {
+        if (!wifiConnected && wifiStationEnabled && strlen(sysConfig.sta_ssid) > 0 &&
+            wcsState == WCS_IDLE && !scanInProgress &&
+            (wifiGiveUpUntil == 0 || (int32_t)(millis() - wifiGiveUpUntil) >= 0)) {
             WiFi.reconnect();
             wcsState = WCS_PENDING;
             wcsStart = millis();
         }
-        if (wifiConnected && !mdnsStarted) {
+        if (wifiConnected && wifiStationEnabled && !mdnsStarted) {
             startMDNS();
         }
         if (elapsedSince(lastDNSRestart) > 3600000UL) {
@@ -3983,7 +2923,7 @@ void selfRecoveryNetworkHeal() {
         }
         networkHealingInProgress = false;
     }
-    selfRecoveryState = SR_IDLE;
+    if (selfRecoveryState == SR_NETWORK_HEAL) selfRecoveryState = SR_IDLE;
 }
 void checkWebServerHealth() {
     unsigned long now = millis();
@@ -4023,7 +2963,10 @@ void manageConnections() {
 }
 void cleanupIdleConnections() {
     if (ESP.getFreeHeap() < 10240) {
-        server.client().stop();
+        WiFiClient c = server.client();
+        if (!c.connected()) {
+            c.stop();
+        }
         delay(10);
     }
 }
@@ -4036,7 +2979,17 @@ void checkFactoryResetButton() {
     static bool lastButtonState = HIGH;
     static bool isPressing = false;    
     static bool solidSet = false;
-    if (factoryResetInProgress) return;    
+    if (factoryResetInProgress) return;
+    if (factoryResetJustCompleted) {
+        if (digitalRead(FACTORY_RESET_PIN) == HIGH) {
+            factoryResetJustCompleted = false;
+            isPressing = false;
+            solidSet = false;
+            buttonHeld = false;
+        }
+        lastButtonState = digitalRead(FACTORY_RESET_PIN);
+        return;
+    }
     bool currentState = digitalRead(FACTORY_RESET_PIN);
     unsigned long now = millis();    
     if (currentState != lastButtonState) {
@@ -4066,7 +3019,7 @@ void checkFactoryResetButton() {
             }
         } else {
             solidSet = false;
-            int blinkInterval = 500 - (holdTime / 11);
+            int blinkInterval = 500 - (int)(holdTime / 11UL);
             if (blinkInterval < 50) blinkInterval = 50;            
             if (elapsedSince(lastFactoryResetBlink) >= (unsigned long)blinkInterval) {
                 lastFactoryResetBlink = now;
@@ -4081,9 +3034,23 @@ void checkFactoryResetButton() {
 }
 void performFactoryReset() {
     if (factoryResetInProgress) return;
-    mqttConfig.enabled = 0;
-    mqttScanPublishPending = false;
     factoryResetInProgress = true;
+    pendingAPRestart = false;
+    pendingWiFiReconnect = false;
+    pendingWiFiBegin = false;
+    pendingStationDisable = false;
+    pendingStationEnable = false;
+    configDirty = false;
+    sysConfigDirty = false;
+    relayConfigDirty = false;
+    selfRecoveryState = SR_IDLE;
+    networkHealingInProgress = false;
+    whState = WH_IDLE;
+    ntpState = NTP_IDLE;
+    aprState = APR_IDLE;
+    wcsState = WCS_IDLE;
+    scanInProgress = false;
+    scanEnabledStaTemp = false;
     frState = FR_INIT_LED;
     frStepTimer = millis();
     factoryResetLEDStep = 0;
@@ -4107,14 +3074,27 @@ void processFactoryReset() {
             }
             break;            
         case FR_DELETE_FILES:
+            if (mqttClient.connected()) {
+                if (WiFi.status() == WL_CONNECTED) {
+                    char t[96]; snprintf(t, sizeof(t), "%s/availability", mqttCfg.base);
+                    mqttClient.publish(t, "offline", true);
+                    mqttClient.disconnect();
+                } else {
+                    mqttTransport.stop();
+                }
+            }
+            for (int i = 0; i < MAX_RELAYS; i++) mqttLastState[i] = "";
+            mqttAttempted = false;
+            mqttForceStatus = true;
+            mqttPrevNumRelays = 0;
+            LittleFS.remove(MQTT_CONFIG_FILE); LittleFS.remove("/mqtt.tmp"); LittleFS.remove("/mqtt.bak"); mqttDefaults();
             if (LittleFS.exists(CONFIG_FILE)) LittleFS.remove(CONFIG_FILE);
             if (LittleFS.exists(EXTCONFIG_FILE)) LittleFS.remove(EXTCONFIG_FILE);
             if (LittleFS.exists(RELAY_FILE)) LittleFS.remove(RELAY_FILE);
             if (LittleFS.exists(PINS_FILE)) LittleFS.remove(PINS_FILE);
-            if (LittleFS.exists(MQTT_CONFIG_FILE)) LittleFS.remove(MQTT_CONFIG_FILE);
             {
-                const char* bases[] = {CONFIG_FILE, EXTCONFIG_FILE, RELAY_FILE, PINS_FILE, MQTT_CONFIG_FILE};
-                for (uint8_t k = 0; k < 5; k++) {
+                const char* bases[] = {CONFIG_FILE, EXTCONFIG_FILE, RELAY_FILE, PINS_FILE};
+                for (uint8_t k = 0; k < 4; k++) {
                     String bak = String(bases[k]) + ".bak";
                     String tmp = String(bases[k]) + ".tmp";
                     if (LittleFS.exists(bak)) LittleFS.remove(bak);
@@ -4124,13 +3104,25 @@ void processFactoryReset() {
             frState = FR_CLEAR_CONFIG;
             break;            
         case FR_CLEAR_CONFIG:
+            rtcInitialized = false;
+            rtcFromFlashOnly = false;
+            pendingNtpJumpEpoch = 0;
+            internalEpoch = 0;
+            crystalDriftPPM = 0;
+            crystalCalibrated = false;
+            driftCompensation = 1.0f;
+            ntpSyncCount = 0;
+            ntpServerIndex = 0;
+            ntpFailCount = 0;
+            wifiGiveUpUntil = 0;
             memset(&sysConfig, 0, sizeof(SystemConfig));
             memset(&extConfig, 0, sizeof(ExtConfig));
             memset(&pinConfig, 0, sizeof(PinConfig));
             initDefaults();
+            configDirty = false;
+            sysConfigDirty = false;
+            relayConfigDirty = false;
             loadRTCState();
-            initMqttDefaults();
-            saveMqttConfig(&mqttConfig);
             updateRelayPins();
             frState = FR_RESET_WIFI;
             break;            
@@ -4160,13 +3152,18 @@ void processFactoryReset() {
                 ntpFailCount = 0;
                 rtcInitialized = false;
                 internalEpoch = 0;
+                internalSyncUptime64 = getUptimeMs64();
                 lastNTPSync = 0;
                 lastNTPSyncEpoch = 0;
+                lastNTPSyncUptime64 = 0;
                 lastDS3231Sync = 0;
                 lastDS3231SyncEpoch = 0;
+                lastDS3231SyncUptime64 = 0;
                 lastBrowserSyncMs = 0;
                 lastBrowserSyncEpoch = 0;
+                lastBrowserSyncUptime64 = 0;
                 wifiStationEnabled = true;
+                wifiStationApplied = false;
                 if (ds3231Present) {
                     syncFromDS3231();
                 }            
@@ -4194,6 +3191,7 @@ void processFactoryReset() {
             if (elapsedSince(frStepTimer) >= 50) {
                 setupWebServer();
                 factoryResetInProgress = false;
+                factoryResetJustCompleted = true;
                 frState = FR_IDLE;
             }
             break;
@@ -4227,17 +3225,29 @@ void processNTPState() {
             break;            
         case NTP_REQUESTING:
             if (elapsedSince(ntpTimer) > 1000) {
+                lastNtpSyncAccepted = false;
                 bool ok = timeClient.forceUpdate();
                 ntpState = NTP_PROCESSING;
                 if (ok) {
                     syncInternalRTC();
+                }
+                if (ok && lastNtpSyncAccepted) {
                     ntpFailCount = 0;
                     ntpServerIndex = 0;
                 } else {
                     ntpFailCount++;
                     if (ntpFailCount > 3) {
-                        ntpServerIndex++;
-                        if (ntpServerIndex > NUM_NTP_SERVERS) ntpServerIndex = 0;
+                        const char* primary = (strlen(sysConfig.ntp_server) > 0) ? sysConfig.ntp_server : NTP_SERVERS[0];
+                        for (uint8_t step = 0; step <= NUM_NTP_SERVERS; step++) {
+                            ntpServerIndex++;
+                            if (ntpServerIndex > NUM_NTP_SERVERS) {
+                                ntpServerIndex = 0;
+                                break;
+                            }
+                            if (strcasecmp(NTP_SERVERS[ntpServerIndex - 1], primary) != 0) {
+                                break;
+                            }
+                        }
                         ntpFailCount = 0;
                     }
                 }
@@ -4252,25 +3262,39 @@ void gentleNetworkHealing() {
     unsigned long now = millis();
     if (elapsedSince(lastGentleHealing) < GENTLE_NETWORK_HEAL_INTERVAL) return;
     lastGentleHealing = now;    
-    if (!wifiConnected && wifiStationEnabled && !networkHealingInProgress && strlen(sysConfig.sta_ssid) > 0) {
+    if (!wifiConnected && wifiStationEnabled && !networkHealingInProgress &&
+        wcsState == WCS_IDLE && !scanInProgress && !pendingWiFiReconnect && !pendingWiFiBegin &&
+        (wifiGiveUpUntil == 0 || (int32_t)(now - wifiGiveUpUntil) >= 0) &&
+        reconnectCountThisHour < MAX_RECONNECT_ATTEMPTS &&
+        strlen(sysConfig.sta_ssid) > 0) {
         networkHealingInProgress = true;
         whState = WH_DISCONNECT;
         whTimer = now;
     }
 }
 void processNetworkHealing() {
-    if (!networkHealingInProgress) return;    
+    if (!networkHealingInProgress) return;
+    if (!wifiStationEnabled || scanInProgress || strlen(sysConfig.sta_ssid) == 0) {
+        networkHealingInProgress = false;
+        whState = WH_IDLE;
+        return;
+    }
     unsigned long now = millis();    
     switch (whState) {
         case WH_IDLE:
+            networkHealingInProgress = false;
             break;            
         case WH_DISCONNECT:
-            WiFi.disconnect();
+            WiFi.disconnect(false);
             whState = WH_CONNECTING;
             whTimer = now;
             break;            
         case WH_CONNECTING:
             if (elapsedSince(whTimer) >= 100) {
+                if (WiFi.getMode() == WIFI_AP) {
+                    WiFi.mode(WIFI_AP_STA);
+                }
+                wifiStationApplied = true;
                 WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
                 whState = WH_WAITING;
                 whTimer = now;
@@ -4280,6 +3304,13 @@ void processNetworkHealing() {
             if (WiFi.status() == WL_CONNECTED) {
                 networkHealingInProgress = false;
                 wifiConnected = true;
+                wifiReconnectAttempts = 0;
+                wifiGiveUpUntil = 0;
+                reconnectCountThisHour = 0;
+                persistentDisconnectTime = 0;
+                timeClient.setPoolServerName(sysConfig.ntp_server);
+                timeClient.setTimeOffset(0);
+                timeClient.begin();
                 startMDNS();
                 whState = WH_IDLE;
             } else if (elapsedSince(whTimer) >= 30000) {
@@ -4289,35 +3320,44 @@ void processNetworkHealing() {
             break;
     }
 }
-void checkConnectionRateLimit() {
+bool checkConnectionRateLimit() {
     unsigned long now = millis();
     if (elapsedSince(reconnectHourStart) >= 3600000UL) {
         reconnectCountThisHour = 0;
         reconnectHourStart = now;
     }
     if (reconnectCountThisHour >= MAX_RECONNECT_ATTEMPTS) {
-        return; 
+        return false; 
     }
     reconnectCountThisHour++;
+    return true;
 }
-void loadFromFile(const char* path, void* data, size_t size) {
-    if (!LittleFS.exists(path)) {
-        String bakPath = String(path) + ".bak";
-        if (LittleFS.exists(bakPath)) {
-            LittleFS.rename(bakPath, path);
-        } else {
-            return;
-        }
-    }
+static bool readExactFile(const char* path, void* data, size_t size) {
+    if (!LittleFS.exists(path)) return false;
     File f = LittleFS.open(path, "r");
-    if (!f) return;   
+    if (!f) return false;
     size_t fileSize = f.size();
-    size_t readSize = (fileSize < size) ? fileSize : size;
-    memset((uint8_t*)data, 0, size);
-    if (readSize > 0) {
-        f.read((uint8_t*)data, readSize);
+    if (fileSize != size) {
+        f.close();
+        return false;
     }
+    size_t got = f.read((uint8_t*)data, size);
     f.close();
+    return got == size;
+}
+bool loadFromFile(const char* path, void* data, size_t size) {
+    memset((uint8_t*)data, 0, size);
+    if (readExactFile(path, data, size)) {
+        return true;
+    }
+    String bakPath = String(path) + ".bak";
+    if (readExactFile(bakPath.c_str(), data, size)) {
+        LittleFS.remove(path);
+        LittleFS.rename(bakPath, path);
+        return true;
+    }
+    memset((uint8_t*)data, 0, size);
+    return false;
 }
 bool saveToFileAtomic(const char* path, const void* data, size_t size) {
     if (ESP.getFreeHeap() < MIN_HEAP_FOR_SAVE) {
@@ -4355,8 +3395,6 @@ bool saveToFileAtomic(const char* path, const void* data, size_t size) {
             LittleFS.rename(bakPath, path);
         }
         LittleFS.remove(tmpPath);
-    } else {
-        if (LittleFS.exists(bakPath)) LittleFS.remove(bakPath);
     }
     return result;
 }
@@ -4364,10 +3402,16 @@ void markConfigDirty() {
     if (!configDirty) {
         configDirtySince = millis();
     }
+    sysConfigDirty = true;
+    relayConfigDirty = true;
     configDirty = true;
 }
 void flushConfigIfNeeded() {
-    if (!configDirty) return;    
+    if (!configDirty) return;
+    if (!sysConfigDirty && !relayConfigDirty) {
+        configDirty = false;
+        return;
+    }
     if (elapsedSince(configDirtySince) < CONFIG_SAVE_MIN_INTERVAL) {
         return;
     }    
@@ -4377,63 +3421,97 @@ void flushConfigIfNeeded() {
     if (ESP.getFreeHeap() < MIN_HEAP_FOR_SAVE) {
         return;
     }
-    bool rtcSaved = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-    bool relaySaved = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);    
-    if (rtcSaved && relaySaved) {
-        configDirty = false;
-        lastConfigSave = millis();
+    bool needSys = sysConfigDirty;
+    bool needRelay = relayConfigDirty;
+    if (needSys) {
+        epoch64_t nowEp = getCurrentEpoch();
+        if (nowEp > EPOCH64_MIN_VALID && nowEp < EPOCH64_APP_MAX) {
+            sysConfigSetLastRtcEpoch(nowEp);
+        }
+        if (saveSysConfigAtomic()) {
+            sysConfigDirty = false;
+        }
+    }
+    if (needRelay) {
+        if (saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS)) {
+            relayConfigDirty = false;
+        }
+    }
+    lastConfigSave = millis();
+    configDirty = (sysConfigDirty || relayConfigDirty);
+    if (configDirty) {
+        configDirtySince = lastConfigSave;
     }
 }
 epoch64_t getCurrentEpoch() {
-    if (!rtcInitialized || internalEpoch == 0) return 0;    
-    unsigned long elapsed = elapsedSince(internalMillisAtLastSync);
-    double elapsedSeconds;    
-    elapsedSeconds = (double)elapsed * driftCompensation / 1000.0;    
-    epoch64_t result = internalEpoch + (epoch64_t)elapsedSeconds;    
-    return result;
+    if (!rtcInitialized || internalEpoch == 0) return 0;
+    uint64_t now64 = getUptimeMs64();
+    if (now64 < internalSyncUptime64) return internalEpoch;
+    uint64_t elapsedMs = now64 - internalSyncUptime64;
+    double elapsedSeconds = (double)elapsedMs * driftCompensation / 1000.0;
+    return internalEpoch + (epoch64_t)elapsedSeconds;
 }
 void syncInternalRTC() {
+    lastNtpSyncAccepted = false;
     unsigned long ntpRaw = timeClient.getEpochTime();
     epoch64_t ntpEpoch = (epoch64_t)ntpRaw;
+    if (rtcInitialized && internalEpoch > 2000000000LL) {
+        while (ntpEpoch + 4294967296LL <= EPOCH64_APP_MAX &&
+               (internalEpoch - ntpEpoch) > 2147483648LL) {
+            ntpEpoch += 4294967296LL;
+        }
+    }
     if (ntpEpoch < EPOCH64_MIN_VALID || ntpEpoch > EPOCH64_APP_MAX) return;
     unsigned long nowMs = millis();    
-    if (rtcInitialized && internalEpoch > 0) {
+    if (rtcInitialized && internalEpoch > 0 && !rtcFromFlashOnly) {
         epoch64_t internalNow = getCurrentEpoch();
-        if (internalNow >= EPOCH64_APP_MIN && internalNow <= EPOCH64_APP_MAX) {
-            int64_t sanityDelta = (int64_t)(ntpEpoch - internalNow);
-            if (sanityDelta < -473040000LL || sanityDelta > 473040000LL) return;
+        int64_t sanityDelta = (int64_t)(ntpEpoch - internalNow);
+        if (sanityDelta < -315360000LL || sanityDelta > 315360000LL) {
+            if (pendingNtpJumpEpoch != 0) {
+                int64_t jumpDiff = (int64_t)(ntpEpoch - pendingNtpJumpEpoch);
+                if (jumpDiff < 0) jumpDiff = -jumpDiff;
+                if (jumpDiff > 60LL) {
+                    pendingNtpJumpEpoch = ntpEpoch;
+                    return;
+                }
+            } else {
+                pendingNtpJumpEpoch = ntpEpoch;
+                return;
+            }
+        } else {
+            pendingNtpJumpEpoch = 0;
+            unsigned long elapsedMs = elapsedSince(internalMillisAtLastSync);
+            if (elapsedMs > 60000UL && elapsedMs < MAX_DRIFT_CALIBRATION_INTERVAL &&
+                lastNTPSyncUptime64 > 0 && lastBrowserSyncUptime64 < lastNTPSyncUptime64) {
+                updateCrystalCalibration(ntpEpoch, nowMs, internalEpoch, internalMillisAtLastSync);
+            }
         }
-        unsigned long elapsedMs = elapsedSince(internalMillisAtLastSync);
-        if (elapsedMs > 60000UL && elapsedMs < MAX_DRIFT_CALIBRATION_INTERVAL) {
-            updateCrystalCalibration(ntpEpoch, nowMs, internalEpoch, internalMillisAtLastSync);
-        }
-    }    
+    }
+    pendingNtpJumpEpoch = 0;
     internalEpoch = ntpEpoch;
     internalMillisAtLastSync = nowMs;
+    internalSyncUptime64 = getUptimeMs64();
     rtcInitialized = true;
+    rtcFromFlashOnly = false;
+    lastNtpSyncAccepted = true;
     lastNTPSync = nowMs;
     lastNTPSyncEpoch = ntpEpoch;
+    lastNTPSyncUptime64 = getUptimeMs64();
     ntpFailCount = 0;
     saveRTCState();
     syncToDS3231(ntpEpoch);
 }
 void syncInternalRTCFromBrowser(epoch64_t browserEpoch) {
     unsigned long nowMs = millis();    
-    if (rtcInitialized && internalEpoch > 0) {
-        unsigned long elapsedMs = elapsedSince(internalMillisAtLastSync);
-        if (elapsedMs > 60000UL && elapsedMs < MAX_DRIFT_CALIBRATION_INTERVAL) {
-            updateCrystalCalibration(browserEpoch, nowMs, internalEpoch, internalMillisAtLastSync);
-        }
-    }    
+    pendingNtpJumpEpoch = 0;
     internalEpoch = browserEpoch;
     internalMillisAtLastSync = nowMs;
+    internalSyncUptime64 = getUptimeMs64();
     rtcInitialized = true;
+    rtcFromFlashOnly = false;
     lastBrowserSyncEpoch = browserEpoch;
     lastBrowserSyncMs = nowMs;
-    lastNTPSync = nowMs;
-    lastNTPSyncEpoch = browserEpoch;
-    lastNTPAttempt = nowMs;
-    ntpFailCount = 0;
+    lastBrowserSyncUptime64 = getUptimeMs64();
     saveRTCState();
     syncToDS3231(browserEpoch);
 }
@@ -4443,10 +3521,10 @@ void saveRTCState() {
     sysConfig.crystal_ppm = crystalDriftPPM;
     sysConfig.crystal_calibrated = crystalCalibrated;
     sysConfig.wifi_station_enabled = wifiStationEnabled;
-    markConfigDirty();
+    markSysConfigDirty();
 }
 void loadRTCState() {
-    if (sysConfig.rtc_drift >= 0.99f && sysConfig.rtc_drift <= 1.01f) {
+    if (isfinite(sysConfig.rtc_drift) && sysConfig.rtc_drift >= 0.99f && sysConfig.rtc_drift <= 1.01f) {
         driftCompensation = sysConfig.rtc_drift;
     } else {
         driftCompensation = 1.0f;
@@ -4454,7 +3532,7 @@ void loadRTCState() {
     if (sysConfig.version >= 8) {
         crystalDriftPPM = sysConfig.crystal_ppm;
         crystalCalibrated = sysConfig.crystal_calibrated;
-        if (fabsf(crystalDriftPPM) > 50.0f) {
+        if (!isfinite(crystalDriftPPM) || fabsf(crystalDriftPPM) > 50.0f) {
             crystalDriftPPM = 0;
             crystalCalibrated = false;
         }
@@ -4472,7 +3550,9 @@ void loadRTCState() {
         if (saved > EPOCH64_MIN_VALID && saved < EPOCH64_APP_MAX) {
             internalEpoch = saved;
             internalMillisAtLastSync = millis();
+            internalSyncUptime64 = getUptimeMs64();
             rtcInitialized = true;
+            rtcFromFlashOnly = true;
         }
     }
 }
@@ -4490,21 +3570,26 @@ void startMDNS() {
     }
 }
 void beginWiFiConnect() {
-    if (!wifiStationEnabled || strlen(sysConfig.sta_ssid) == 0) return;
+    if (!wifiStationEnabled || strlen(sysConfig.sta_ssid) == 0 || scanInProgress) return;
     if (wifiGiveUpUntil != 0 && (int32_t)(millis() - wifiGiveUpUntil) < 0) return;    
-    checkConnectionRateLimit();
-    if (reconnectCountThisHour >= MAX_RECONNECT_ATTEMPTS) {
+    if (!checkConnectionRateLimit()) {
         if (persistentDisconnectTime == 0) persistentDisconnectTime = millis();        
         if (elapsedSince(persistentDisconnectTime) > 7200000UL) {
+            reconnectCountThisHour = 0;
+            persistentDisconnectTime = 0;
             selfRecoveryWifiReconnect(); 
         }
         return;
     }
     persistentDisconnectTime = 0;    
     wifiReconnectAttempts++;
+    if (WiFi.getMode() == WIFI_AP) {
+        WiFi.mode(WIFI_AP_STA);
+    }
+    wifiStationApplied = true;
     WiFi.disconnect(false);    
     pendingWiFiBegin = true;
-    pendingWiFiBeginAt = millis() - 700UL;
+    pendingWiFiBeginAt = millis();
     wcsState = WCS_PENDING;
     wcsStart = millis();
 }
@@ -4532,6 +3617,10 @@ void processAPRestart() {
                     WiFi.softAP(sysConfig.ap_ssid, nullptr, ch, hidden);
                 aprState = APR_IDLE;
             }
+            break;
+        case APR_IDLE:
+        default:
+            aprState = APR_IDLE;
             break;
     }
 }
@@ -4573,7 +3662,9 @@ void performSelfCheck() {
             initDefaults();
         }
     }
-    for (int i = 0; i < numRelays; i++) {
+    int safeNum = (numRelays > MAX_RELAYS) ? MAX_RELAYS : numRelays;
+    for (int i = 0; i < safeNum; i++) {
+        if (relayConfigs[i].pin == 0xFF) continue;
         pinMode(relayConfigs[i].pin, OUTPUT);
     }
     if (sysConfig.magic != EEPROM_MAGIC) {
@@ -4581,10 +3672,17 @@ void performSelfCheck() {
     }
 }
 void updateRelayPins() {
-    for (int i = 0; i < numRelays; i++) {
+    int safeNum = (numRelays > MAX_RELAYS) ? MAX_RELAYS : numRelays;
+    for (int i = 0; i < safeNum; i++) {
+        if (relayConfigs[i].pin == 0xFF) continue;
+        uint8_t level;
+        if (relayConfigs[i].manualOverride) {
+            level = (relayConfigs[i].activeLow ? !relayConfigs[i].manualState : relayConfigs[i].manualState) ? HIGH : LOW;
+        } else {
+            level = relayConfigs[i].activeLow ? HIGH : LOW;
+        }
+        digitalWrite(relayConfigs[i].pin, level);
         pinMode(relayConfigs[i].pin, OUTPUT);
-        digitalWrite(relayConfigs[i].pin, 
-            relayConfigs[i].activeLow ? HIGH : LOW);
     }
 }
 void proactiveMaintenance() {
@@ -4601,9 +3699,17 @@ void proactiveMaintenance() {
             lastWeakSignalRecovery = now;
         }
     }    
+    if (wifiConnected && wifiStationEnabled && !mdnsStarted && selfRecoveryState == SR_IDLE) {
+        selfRecoveryState = SR_NETWORK_HEAL;
+    }
     if (rtcInitialized && wifiConnected && wifiStationEnabled) {
-        unsigned long timeSinceSync = (lastNTPSync > 0) ? elapsedSince(lastNTPSync) : 0;
-        if (timeSinceSync > 3600000UL && elapsedSince(lastNTPAttempt) > NTP_RETRY_INTERVAL) {
+        uint64_t now64pm = getUptimeMs64();
+        uint64_t syncIntervalMs = (uint64_t)((extConfig.ntp_sync_hours >= 1 && extConfig.ntp_sync_hours <= 24)
+            ? extConfig.ntp_sync_hours : 1) * 3600000ULL;
+        uint64_t timeSinceSync = (lastNTPSyncUptime64 > 0 && now64pm > lastNTPSyncUptime64)
+            ? (now64pm - lastNTPSyncUptime64) : 0;
+        if ((lastNTPSyncUptime64 == 0 || timeSinceSync >= syncIntervalMs) &&
+            elapsedSince(lastNTPAttempt) > NTP_RETRY_INTERVAL) {
             tryNTPSync();
         }
     } else if (!rtcInitialized && wifiConnected && wifiStationEnabled &&
@@ -4615,9 +3721,22 @@ void proactiveMaintenance() {
     static unsigned long lastFSCheck = 0;
     if (elapsedSince(lastFSCheck) > 86400000UL) {
         if (!LittleFS.exists(CONFIG_FILE)) {
-            loadConfiguration();
+            if (sysConfig.magic == EEPROM_MAGIC) {
+                markSysConfigDirty();
+            } else {
+                loadConfiguration();
+            }
         }
         lastFSCheck = now;
+    }
+    static unsigned long lastEpochPersist = 0;
+    if (rtcInitialized && elapsedSince(lastEpochPersist) > 3600000UL) {
+        epoch64_t nowEp = getCurrentEpoch();
+        if (nowEp > EPOCH64_MIN_VALID && nowEp < EPOCH64_APP_MAX) {
+            sysConfigSetLastRtcEpoch(nowEp);
+            markSysConfigDirty();
+        }
+        lastEpochPersist = now;
     }
     if (elapsedSince(lastDNSRestart) > 3600000UL) {
         selfRecoveryDNS(); 
@@ -4672,6 +3791,11 @@ void initDefaults() {
                 relayConfigs[i].schedule.monthMask[s] = 0;
                 relayConfigs[i].schedule.enabled[s] = false;
             }
+        } else {
+            relayConfigs[i].pin = 0xFF;
+            relayConfigs[i].activeLow = true;
+            snprintf(relayConfigs[i].name, sizeof(relayConfigs[i].name),
+                     "Relay %d", i + 1);
         }
     }    
     saveConfiguration();
@@ -4679,10 +3803,20 @@ void initDefaults() {
     savePinConfig();
 }
 void loadConfiguration() {
-    loadFromFile(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-    if (sysConfig.magic != EEPROM_MAGIC) {
-        initDefaults();
-        return;
+    bool cfgLoaded = loadFromFile(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
+    if (!cfgLoaded || sysConfig.magic != EEPROM_MAGIC || !verifySysConfigCrc(sysConfig)) {
+        String bakPath = String(CONFIG_FILE) + ".bak";
+        SystemConfig bakCfg;
+        memset(&bakCfg, 0, sizeof(SystemConfig));
+        if (readExactFile(bakPath.c_str(), &bakCfg, sizeof(SystemConfig)) &&
+            bakCfg.magic == EEPROM_MAGIC && verifySysConfigCrc(bakCfg)) {
+            sysConfig = bakCfg;
+            LittleFS.remove(CONFIG_FILE);
+            LittleFS.rename(bakPath, CONFIG_FILE);
+        } else {
+            initDefaults();
+            return;
+        }
     }
     if (sysConfig.version < 8) {
         sysConfig.crystal_ppm = 0;
@@ -4692,7 +3826,41 @@ void loadConfiguration() {
         sysConfig.wifi_station_enabled = true;
     }
     sysConfig.version = EEPROM_VERSION;
+    ensureSysConfigStrings(sysConfig);
     loadFromFile(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
+    
+    {
+        static const uint8_t VP[] = {16, 14, 12, 13, 3, 1};
+        bool used[6] = {false,false,false,false,false,false};
+        bool corrupt = false;
+        int validCount = 0;
+        for (int i = 0; i < MAX_RELAYS; i++) {
+            uint8_t p = relayConfigs[i].pin;
+            if (p == 0xFF) continue;
+            bool knownPin = false;
+            for (uint8_t k = 0; k < 6; k++) {
+                if (VP[k] == p) {
+                    if (used[k]) { corrupt = true; break; }
+                    used[k] = true;
+                    knownPin = true;
+                    break;
+                }
+            }
+            if (!knownPin) { corrupt = true; break; }
+            validCount++;
+        }
+        if (corrupt || validCount == 0) {
+            String bakPath = String(RELAY_FILE) + ".bak";
+            if (LittleFS.exists(bakPath)) {
+                File bf = LittleFS.open(bakPath, "r");
+                if (bf && bf.size() == sizeof(RelayConfig) * MAX_RELAYS) {
+                    memset(relayConfigs, 0, sizeof(relayConfigs));
+                    bf.read((uint8_t*)relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
+                }
+                if (bf) bf.close();
+            }
+        }
+    }
     
     for (int i = 0; i < MAX_RELAYS; i++) {
         for (int s = 0; s < 8; s++) {
@@ -4713,41 +3881,67 @@ void loadConfiguration() {
         static const uint8_t NUM_VALID_PINS = 6;
         bool used[NUM_VALID_PINS];
         memset(used, 0, sizeof(used));
+        bool repairSlot[MAX_RELAYS];
+        memset(repairSlot, 0, sizeof(repairSlot));
+        int validAssigned = 0;
         for (int i = 0; i < MAX_RELAYS; i++) {
+            if (relayConfigs[i].pin == 0xFF) continue;
             int idx = -1;
             for (uint8_t k = 0; k < NUM_VALID_PINS; k++) {
                 if (relayConfigs[i].pin == VALID_PINS[k]) { idx = k; break; }
             }
-            bool needsRepair = (idx < 0) || used[idx];
-            if (needsRepair) {
-                idx = -1;
-                for (uint8_t k = 0; k < NUM_VALID_PINS; k++) {
-                    if (!used[k]) { idx = k; break; }
-                }
-                if (idx < 0) {
-                    relayConfigs[i].pin = 0xFF;
-                    relayConfigs[i].activeLow = true;
-                    continue;
-                }
-                relayConfigs[i].pin = VALID_PINS[idx];
-                relayConfigs[i].activeLow = true;
+            if (idx >= 0 && !used[idx]) {
+                used[idx] = true;
+                validAssigned++;
+            } else {
+                repairSlot[i] = true;
             }
+        }
+        for (int i = 0; i < MAX_RELAYS; i++) {
+            if (!repairSlot[i]) continue;
+            int idx = -1;
+            for (uint8_t k = 0; k < NUM_VALID_PINS; k++) {
+                if (!used[k]) { idx = k; break; }
+            }
+            if (idx < 0) {
+                relayConfigs[i].pin = 0xFF;
+                relayConfigs[i].activeLow = true;
+                continue;
+            }
+            relayConfigs[i].pin = VALID_PINS[idx];
+            relayConfigs[i].activeLow = true;
             used[idx] = true;
+            validAssigned++;
+        }
+        if (validAssigned == 0) {
+            for (uint8_t k = 0; k < NUM_VALID_PINS; k++) {
+                relayConfigs[k].pin = VALID_PINS[k];
+                relayConfigs[k].activeLow = true;
+            }
         }
     }
     
     for (int i = 0; i < MAX_RELAYS; i++) {
-        if (strlen(relayConfigs[i].name) == 0) {
-            sprintf(relayConfigs[i].name, "Relay %d", i + 1);
+        if (!memchr(relayConfigs[i].name, '\0', sizeof(relayConfigs[i].name))) {
+            size_t n = sizeof(relayConfigs[i].name) - 1;
+            while (n > 0 && ((uint8_t)relayConfigs[i].name[n] & 0xC0) == 0x80) n--;
+            relayConfigs[i].name[n] = '\0';
+        }
+        char cleanName[16];
+        if (sanitizeRelayName(relayConfigs[i].name, cleanName)) {
+            memcpy(relayConfigs[i].name, cleanName, sizeof(cleanName));
+        } else {
+            char nbuf[24];
+            snprintf(nbuf, sizeof(nbuf), "Relay %d", i + 1);
+            strlcpy(relayConfigs[i].name, nbuf, sizeof(relayConfigs[i].name));
         }
     }
 }
 void saveConfiguration() {
-    bool ok1 = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
+    bool ok1 = saveSysConfigAtomic();
     bool ok2 = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    if (!ok1 || !ok2) {
-        markConfigDirty();
-    }
+    if (!ok1) markSysConfigDirty();
+    if (!ok2) markRelayConfigDirty();
 }
 void loadExtConfig() {
     loadFromFile(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
@@ -4763,8 +3957,8 @@ void loadExtConfig() {
     if (extConfig.ntp_sync_hours < 1 || extConfig.ntp_sync_hours > 24) extConfig.ntp_sync_hours = 1;
 }
 
-void saveExtConfig() {
-    saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
+bool saveExtConfig() {
+    return saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
 }
 void loadPinConfig() {
     loadFromFile(PINS_FILE, &pinConfig, sizeof(PinConfig));
@@ -4780,17 +3974,20 @@ void loadPinConfig() {
             relayConfigs[i].pin = defaultPins[i];
             relayConfigs[i].activeLow = true;
         }
+        for (int i = 6; i < MAX_RELAYS; i++) {
+            relayConfigs[i].pin = 0xFF;
+        }
         saveConfiguration();
         return;
     }    
-    if (pinConfig.numRelays < 1 || pinConfig.numRelays > MAX_RELAYS) {
+    if (pinConfig.numRelays < 1 || pinConfig.numRelays > 6) {
         pinConfig.numRelays = 6;
     }
     numRelays = pinConfig.numRelays;
     relayActiveLow = pinConfig.globalActiveLow;
 }
-void savePinConfig() {
-    saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
+bool savePinConfig() {
+    return saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
 }
 
 // =============================================================================
@@ -4804,17 +4001,25 @@ void setup() {
         LittleFS.format();
         LittleFS.begin();
     }
+    mqttLoad();
+    mqttClient.setServer(mqttCfg.host, mqttCfg.port);
+    mqttClient.setCallback(mqttCallback);
+    WiFi.persistent(false);
+    mqttTransport.setTimeout(1500);
+    mqttClient.setBufferSize(512);
+    mqttClient.setSocketTimeout(1);
     initDS3231();    
     loadConfiguration();
     loadExtConfig();
     loadPinConfig();
+    mqttPrevNumRelays = numRelays;
     loadRTCState();
-    loadMqttConfig();
-    initializeMqttClient();
     updateRelayPins();    
     wifiStationEnabled = sysConfig.wifi_station_enabled;    
+    wifiStationApplied = false;
     if (strlen(sysConfig.sta_ssid) > 0 && wifiStationEnabled) {
         WiFi.mode(WIFI_AP_STA);
+        wifiStationApplied = true;
         WiFi.setAutoReconnect(false);
         WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
         wcsState = WCS_PENDING;
@@ -4877,6 +4082,12 @@ void loop() {
     checkWebServerHealth();
     checkDNSHealth();    
     processFactoryReset();
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        dnsServer.processNextRequest();
+        server.handleClient();
+        yield();
+        return;
+    }
     processNTPState();
     processNetworkHealing();    
     checkFactoryResetButton();    
@@ -4918,6 +4129,7 @@ void loop() {
     }    
     dnsServer.processNextRequest();
     server.handleClient();
+    mqttLoop();
     if (mdnsStarted) MDNS.update();
     processAPRestart();
     if (pendingWiFiReconnect && elapsedSince(pendingWiFiReconnectAt) >= 800UL) {
@@ -4928,27 +4140,58 @@ void loop() {
         pendingAPRestart = false;
         restartAP();
     }
-    if (pendingWiFiBegin && elapsedSince(pendingWiFiBeginAt) >= 800UL) {
+    if (pendingWiFiBegin && elapsedSince(pendingWiFiBeginAt) >= 100UL) {
         pendingWiFiBegin = false;
-        if (wifiStationEnabled && strlen(sysConfig.sta_ssid) > 0 && WiFi.status() != WL_CONNECTED) {
+        if (wifiStationEnabled && !scanInProgress && strlen(sysConfig.sta_ssid) > 0 && WiFi.status() != WL_CONNECTED) {
+            if (WiFi.getMode() == WIFI_AP) {
+                WiFi.mode(WIFI_AP_STA);
+            }
+            wifiStationApplied = true;
             WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
         }
     }
     if (pendingStationDisable && elapsedSince(pendingStationDisableAt) >= 500UL) {
         pendingStationDisable = false;
+        pendingStationEnable = false;
         disableWiFiStation();
     }
+    if (pendingStationEnable && !pendingStationDisable && wifiStationEnabled &&
+        strlen(sysConfig.sta_ssid) > 0 && elapsedSince(pendingStationEnableAt) >= 500UL) {
+        pendingStationEnable = false;
+        WiFi.mode(WIFI_AP_STA);
+        if (WiFi.status() != WL_CONNECTED) {
+            WiFi.begin(sysConfig.sta_ssid, sysConfig.sta_password);
+        }
+        wifiStationApplied = true;
+        wcsState = WCS_PENDING;
+        wcsStart = millis();
+        wifiReconnectAttempts = 0;
+        reconnectCountThisHour = 0;
+        wifiGiveUpUntil = 0;
+    }
     updateStatusLED();    
-    if (wifiStationEnabled && wifiConnected && WiFi.status() != WL_CONNECTED) {
+    if (wifiStationEnabled && wifiConnected && WiFi.status() != WL_CONNECTED && wcsState == WCS_IDLE && !scanInProgress) {
         if (wifiReconnectAttempts < 3) {
             WiFi.reconnect();
             wifiReconnectAttempts++;
+            wcsState = WCS_PENDING;
+            wcsStart = millis();
         } else {
+            wifiConnected = false;
+            if (MDNS.isRunning()) MDNS.end();
+            mdnsStarted = false;
             selfRecoveryState = SR_WIFI_RECONNECT;
         }
     }    
-    if (ESP.getFreeHeap() < CRITICAL_HEAP_THRESHOLD) {
-        selfRecoveryState = SR_MEMORY_CLEANUP;
+    {
+        static unsigned long lastCriticalMemTrigger = 0;
+        if (ESP.getFreeHeap() < CRITICAL_HEAP_THRESHOLD &&
+            (lastCriticalMemTrigger == 0 || elapsedSince(lastCriticalMemTrigger) >= 30000UL)) {
+            lastCriticalMemTrigger = now;
+            if (selfRecoveryState == SR_IDLE) {
+                selfRecoveryState = SR_MEMORY_CLEANUP;
+            }
+        }
     }    
     if (rtcInitialized) {
         epoch64_t currentEpoch = getCurrentEpoch();
@@ -4998,16 +4241,39 @@ void loop() {
             beginWiFiConnect();
         } else if (!wifiConnected && connected) {
             wifiConnected = true;
+            wifiStationApplied = true;
             wifiReconnectAttempts = 0;
+            wifiGiveUpUntil = 0;
+            reconnectCountThisHour = 0;
             wcsState = WCS_IDLE;
             persistentDisconnectTime = 0;
+            timeClient.setPoolServerName(sysConfig.ntp_server);
+            timeClient.setTimeOffset(0);
+            timeClient.begin();
             startMDNS();
             lastNTPSync = 0;
             lastNTPSyncEpoch = 0;
+            lastNTPAttempt = 0;
+            ntpFailCount = 0;
         }
     } else if (!wifiStationEnabled && wifiConnected) {
         wifiConnected = false;
+        if (MDNS.isRunning()) MDNS.end();
         mdnsStarted = false;
+    }
+    if (scanInProgress && scanStartTime > 0 && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
+        scanInProgress = false;
+        scanResultCount = -1;
+        WiFi.scanDelete();
+    }
+    if (scanEnabledStaTemp && !scanInProgress && !wifiStationEnabled &&
+        (scanResultCount < 0 || elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS + 10000UL)) {
+        if (scanResultCount >= 0) {
+            WiFi.scanDelete();
+            scanResultCount = -1;
+        }
+        WiFi.mode(WIFI_AP);
+        scanEnabledStaTemp = false;
     }
     if (wifiConnected && wifiStationEnabled && ESP.getFreeHeap() > MIN_HEAP_FOR_NTP && ntpState == NTP_IDLE) {
         bool doSync = false;
@@ -5029,10 +4295,14 @@ void loop() {
         } else if (ntpFailCount > 0 && elapsedSince(lastNTPAttempt) >= NTP_RETRY_INTERVAL) {
             doSync = true;
         }       
-        if (!doSync && lastNTPSync > 0 && elapsedSince(lastNTPSync) > 86400000UL &&
-            elapsedSince(lastNTPAttempt) >= NTP_RETRY_INTERVAL) {
-            doSync = true;
-        }        
+        if (!doSync && lastNTPSyncUptime64 > 0) {
+            uint64_t now64 = getUptimeMs64();
+            if (now64 > lastNTPSyncUptime64 &&
+                (now64 - lastNTPSyncUptime64) > 86400000ULL &&
+                elapsedSince(lastNTPAttempt) >= NTP_RETRY_INTERVAL) {
+                doSync = true;
+            }
+        }
         if (doSync) {
             tryNTPSync();
         }
@@ -5051,9 +4321,12 @@ void loop() {
             selfRecoveryState = SR_RTC_RECOVER;
         }
     }    
-    if (elapsedSince(lastHeapCheck) >= HEAP_CHECK_INTERVAL) {
-        lastHeapCheck = now;
-        performHeapCleanup();
+    {
+        static unsigned long lastPeriodicCleanup = 0;
+        if (elapsedSince(lastPeriodicCleanup) >= HEAP_CHECK_INTERVAL) {
+            lastPeriodicCleanup = now;
+            performHeapCleanup();
+        }
     }    
     if (elapsedSince(lastSelfCheck) >= SELF_CHECK_INTERVAL) {
         lastSelfCheck = now;
@@ -5070,9 +4343,6 @@ void loop() {
             processRelaySchedules();
         }
     }
-    mqttService();
-    mqttProcessCommand();
-    mqttPublishPeriodic();
     flushConfigIfNeeded();    
     yield();
 }
@@ -5087,7 +4357,11 @@ void processRelaySchedules() {
     if (epoch < EPOCH64_MIN_VALID || epoch > EPOCH64_APP_MAX) {
         for (int i = 0; i < safeNumRelays; i++) {
             if (relayConfigs[i].pin == 0xFF) continue;
-            if (!relayConfigs[i].manualOverride) {
+            if (relayConfigs[i].manualOverride) {
+                digitalWrite(relayConfigs[i].pin,
+                    relayConfigs[i].activeLow ? !relayConfigs[i].manualState
+                                              :  relayConfigs[i].manualState);
+            } else {
                 digitalWrite(relayConfigs[i].pin, 
                     relayConfigs[i].activeLow ? HIGH : LOW);
             }
@@ -5140,10 +4414,8 @@ void processRelaySchedules() {
             if (mMask != 0 && !(mMask & (1u << refTm.tm_mon))) continue;
             on = true;
         }
-        if (relayConfigs[i].pin != 0xFF) {
-            digitalWrite(relayConfigs[i].pin,
-                relayConfigs[i].activeLow ? !on : on);
-        }
+        digitalWrite(relayConfigs[i].pin,
+            relayConfigs[i].activeLow ? !on : on);
     }
 }
 
@@ -5203,19 +4475,30 @@ void handleConnectTest() { server.send_P(200, "text/plain", PSTR("Microsoft Conn
 void handleNcsi() { server.send_P(200, "text/plain", PSTR("Microsoft NCSI")); }
 void handleRedirect() { server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true); server.send(302, "text/plain", ""); }
 void handleNotFound() { 
-    String host = (wifiConnected && WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+    IPAddress localIp = server.client().localIP();
+    IPAddress apIp = WiFi.softAPIP();
+    String host;
+    if (localIp == apIp) {
+        host = apIp.toString();
+    } else if (wifiConnected && WiFi.status() == WL_CONNECTED) {
+        host = WiFi.localIP().toString();
+    } else {
+        host = apIp.toString();
+    }
     server.sendHeader("Location", "http://" + host + "/", true); 
     server.send(302, "text/plain", ""); 
 }
 void setupWebServer() {
     if (!webServerHandlersRegistered) {
+        server.on("/mqtt", HTTP_GET, mqttHandlePage);
+        server.on("/api/mqtt", HTTP_GET, mqttHandleGet);
+        server.on("/api/mqtt", HTTP_POST, mqttHandleSave);
         server.on("/",       HTTP_GET, handleRoot);
         server.on("/wifi",   HTTP_GET, handleWiFiPage);
         server.on("/ntp",    HTTP_GET, handleNtpPage);
         server.on("/ap",     HTTP_GET, handleApPage);
         server.on("/pins",   HTTP_GET, handlePinsPage);
         server.on("/system", HTTP_GET, handleSystemPage);
-        server.on("/mqtt",   HTTP_GET, handleMqttPage);
         server.on("/style.css", HTTP_GET, handleStyleCss);
         server.on("/api/relays",       HTTP_GET,  handleGetRelays);
         server.on("/api/relay/manual", HTTP_POST, handleManualControl);
@@ -5239,8 +4522,6 @@ void setupWebServer() {
         server.on("/api/pins", HTTP_POST, handleSavePins);
         server.on("/api/pins/reset", HTTP_POST, handleResetPins);  
         server.on("/api/system",        HTTP_GET,  handleGetSystem);
-        server.on("/api/mqtt",          HTTP_GET,  handleGetMqtt);
-        server.on("/api/mqtt",          HTTP_POST, handleSaveMqtt);
         server.on("/api/system",        HTTP_POST, handleSaveSystem);
         server.on("/api/reset",         HTTP_POST, handleReset);
         server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
@@ -5270,6 +4551,14 @@ void handleGetRelays() {
         server.send(503, "application/json", "{\"error\":\"Low memory, retry shortly\"}");
         return;
     }
+    {
+        String probe;
+        if (!probe.reserve(2048)) {
+            server.send(503, "application/json", "{\"error\":\"Low heap fragmentation, retry shortly\"}");
+            return;
+        }
+        probe = "";
+    }
     int safeNumRelays = (numRelays > MAX_RELAYS) ? MAX_RELAYS : numRelays;
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "application/json", "");
@@ -5282,12 +4571,9 @@ void handleGetRelays() {
         }
         String entry;
         if (!entry.reserve(2048)) {
-            if (i > 0) server.sendContent(",");
-            server.sendContent("{\"name\":\"Relay ");
-            server.sendContent(String(i + 1));
-            server.sendContent("\",\"state\":false,\"manual\":false,\"schedules\":[]}");
             server.sendContent("]");
             server.sendContent("");
+            server.client().stop();
             return;
         }
         if (i > 0) entry += ",";
@@ -5329,24 +4615,22 @@ void handleSaveRelayName() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) { server.send(503, "application/json", "{\"success\":false}"); return; }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     StaticJsonDocument<128> doc;
     if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    int relay = doc["relay"];
-    const char* name = doc["name"];
-    if (relay >= 0 && relay < numRelays && name && strlen(name) > 0) {
+    if (!doc["relay"].is<int>() || !doc["name"].is<const char*>()) { server.send(400, "application/json", "{\"success\":false}"); return; }
+    int relay = doc["relay"].as<int>();
+    const char* name = doc["name"].as<const char*>();
+    if (relay >= 0 && relay < (int)numRelays && relay < MAX_RELAYS && name && strlen(name) > 0) {
         char trimmed[16];
-        size_t n = strnlen(name, 15);
-        memcpy(trimmed, name, n);
-        trimmed[n] = '\0';
-        bool hasContent = false;
-        for (size_t k = 0; k < n; k++) if (trimmed[k] != ' ') { hasContent = true; break; }
-        if (!hasContent) {
+        if (!sanitizeRelayName(name, trimmed)) {
             server.send(400, "application/json", "{\"success\":false}");
             return;
         }
-        memcpy(relayConfigs[relay].name, trimmed, n + 1);
-        markConfigDirty();
+        memcpy(relayConfigs[relay].name, trimmed, sizeof(trimmed));
+        markRelayConfigDirty();
+        mqttForceStatus = true;
         server.send(200, "application/json", "{\"success\":true}");
     } else {
         server.send(400, "application/json", "{\"success\":false}");
@@ -5357,17 +4641,22 @@ void handleManualControl() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) { server.send(503, "application/json", "{\"success\":false}"); return; }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     StaticJsonDocument<128> doc;
     if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    int relay = doc["relay"]; 
-    bool state = doc["state"];
-    if (relay >= 0 && relay < numRelays) {
+    if (!doc["relay"].is<int>() || !doc["state"].is<bool>()) { server.send(400, "application/json", "{\"success\":false}"); return; }
+    int relay = doc["relay"].as<int>(); 
+    bool state = doc["state"].as<bool>();
+    if (relay >= 0 && relay < (int)numRelays && relay < MAX_RELAYS) {
         relayConfigs[relay].manualOverride = true;
         relayConfigs[relay].manualState = state;
-        digitalWrite(relayConfigs[relay].pin,
-            relayConfigs[relay].activeLow ? !state : state);
-        markConfigDirty();
+        if (relayConfigs[relay].pin != 0xFF) {
+            digitalWrite(relayConfigs[relay].pin,
+                relayConfigs[relay].activeLow ? !state : state);
+        }
+        markRelayConfigDirty();
+        mqttForceStatus = true;
         server.send(200, "application/json", "{\"success\":true}");
     } else {
         server.send(400, "application/json", "{\"success\":false}");
@@ -5378,14 +4667,17 @@ void handleResetManual() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) { server.send(503, "application/json", "{\"success\":false}"); return; }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     StaticJsonDocument<64> doc;
     if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    int relay = doc["relay"];
-    if (relay >= 0 && relay < numRelays) {
+    if (!doc["relay"].is<int>()) { server.send(400, "application/json", "{\"success\":false}"); return; }
+    int relay = doc["relay"].as<int>();
+    if (relay >= 0 && relay < (int)numRelays && relay < MAX_RELAYS) {
         relayConfigs[relay].manualOverride = false;
         processRelaySchedules();
-        markConfigDirty();
+        markRelayConfigDirty();
+        mqttForceStatus = true;
         server.send(200, "application/json", "{\"success\":true}");
     } else {
         server.send(400, "application/json", "{\"success\":false}");
@@ -5396,13 +4688,17 @@ void handleSaveRelay() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }
+    if (factoryResetInProgress || frState != FR_IDLE) { server.send(503, "application/json", "{\"success\":false}"); return; }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     DynamicJsonDocument doc(4096);
     if (deserializeJson(doc, server.arg("plain"))) {
         server.send(400, "application/json", "{\"success\":false}"); return;
     }
-    int relay = doc["relay"] | -1;
-    if (relay < 0 || relay >= numRelays) {
+    if (!doc["relay"].is<int>()) {
+        server.send(400, "application/json", "{\"success\":false}"); return;
+    }
+    int relay = doc["relay"].as<int>();
+    if (relay < 0 || relay >= (int)numRelays || relay >= MAX_RELAYS) {
         server.send(400, "application/json", "{\"success\":false}"); return;
     }
     JsonArray schedules = doc["schedules"];
@@ -5418,12 +4714,18 @@ void handleSaveRelay() {
         int eh = sc["stopHour"]    | 0;
         int em = sc["stopMinute"]  | 0;
         int es = sc["stopSecond"]  | 0;
-        if (sh < 0) sh = 0; if (sh > 23) sh = 23;
-        if (sm < 0) sm = 0; if (sm > 59) sm = 59;
-        if (ss < 0) ss = 0; if (ss > 59) ss = 59;
-        if (eh < 0) eh = 0; if (eh > 23) eh = 23;
-        if (em < 0) em = 0; if (em > 59) em = 59;
-        if (es < 0) es = 0; if (es > 59) es = 59;
+        if (sh < 0) sh = 0;
+        if (sh > 23) sh = 23;
+        if (sm < 0) sm = 0;
+        if (sm > 59) sm = 59;
+        if (ss < 0) ss = 0;
+        if (ss > 59) ss = 59;
+        if (eh < 0) eh = 0;
+        if (eh > 23) eh = 23;
+        if (em < 0) em = 0;
+        if (em > 59) em = 59;
+        if (es < 0) es = 0;
+        if (es > 59) es = 59;
         relayConfigs[relay].schedule.startHour[s]   = (uint8_t)sh;
         relayConfigs[relay].schedule.startMinute[s] = (uint8_t)sm;
         relayConfigs[relay].schedule.startSecond[s] = (uint8_t)ss;
@@ -5434,8 +4736,8 @@ void handleSaveRelay() {
         uint8_t  newDays  = sc.containsKey("days")
                               ? (((uint8_t)(sc["days"] | 0)) & 0x7Fu)
                               : 0x7Fu;
-        uint32_t newMDays = ((uint32_t)(sc["monthDays"] | 0)) & 0x7FFFFFFFUL;
-        uint16_t newMMask = ((uint16_t)(sc["monthMask"] | 0)) & 0x0FFFu;
+        uint32_t newMDays = ((uint32_t)(sc["monthDays"] | 0UL)) & 0x7FFFFFFFUL;
+        uint16_t newMMask = ((uint16_t)(sc["monthMask"] | 0U)) & 0x0FFFu;
         if (newMDays == 0x7FFFFFFFUL) newMDays = 0;
         if (newMMask == 0x0FFFu)      newMMask = 0;
         relayConfigs[relay].schedule.days[s]      = newDays;
@@ -5455,7 +4757,7 @@ void handleSaveRelay() {
         relayConfigs[relay].schedule.monthDays[s]   = 0;
         relayConfigs[relay].schedule.monthMask[s]   = 0;
     }
-    markConfigDirty();
+    markRelayConfigDirty();
     server.send(200, "application/json", "{\"success\":true}");
 }
 void handleGetTime() {
@@ -5480,9 +4782,9 @@ void handleGetTime() {
                 "SUN","MON","TUE","WED","THU","FRI","SAT"
             };
             if (t.tm_wday >= 0 && t.tm_wday < 7) dayStr = DAY_NAMES[t.tm_wday];
-            char dbuf[16];
+            char dbuf[24];
             snprintf(dbuf, sizeof(dbuf), "%02d/%02d/%04d",
-                     t.tm_mon + 1, t.tm_mday, t.tm_year + 1900);
+                     (t.tm_mon + 1) & 0xFF, t.tm_mday & 0xFF, (int)(t.tm_year + 1900));
             dateStr = dbuf;
         }
     }    
@@ -5490,20 +4792,21 @@ void handleGetTime() {
                       lastDS3231SyncEpoch > 0 || lastBrowserSyncEpoch > 0);
     bool ntpFresh = false;
     if (ntpSynced) {
-        unsigned long oldestAge = 0xFFFFFFFFUL;
-        if (lastNTPSync > 0) {
-            unsigned long a = elapsedSince(lastNTPSync);
+        uint64_t now64 = getUptimeMs64();
+        uint64_t oldestAge = UINT64_MAX;
+        if (lastNTPSyncUptime64 > 0 && lastNTPSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastNTPSyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (lastBrowserSyncMs > 0) {
-            unsigned long a = elapsedSince(lastBrowserSyncMs);
+        if (lastBrowserSyncUptime64 > 0 && lastBrowserSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastBrowserSyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (lastDS3231Sync > 0) {
-            unsigned long a = elapsedSince(lastDS3231Sync);
+        if (lastDS3231SyncUptime64 > 0 && lastDS3231SyncUptime64 <= now64) {
+            uint64_t a = now64 - lastDS3231SyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (oldestAge < 172800000UL) ntpFresh = true;
+        if (oldestAge < 172800000ULL) ntpFresh = true;
     }
     server.send(200, "application/json", "{\"time\":\"" + ts + "\",\"day\":\"" + dayStr + "\",\"date\":\"" + dateStr + "\",\"wifi\":" + String(wifiConnected ? "true" : "false") + ",\"ntp\":" + String(ntpFresh ? "true" : "false") + "}");
 }
@@ -5512,6 +4815,10 @@ void handleBrowserTimeSync() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
     if (!server.hasArg("plain")) { 
         server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing body\"}"); 
         return; 
@@ -5531,16 +4838,6 @@ void handleBrowserTimeSync() {
         server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid timestamp\"}"); 
         return;
     }    
-    if (rtcInitialized && internalEpoch > 0) {
-        epoch64_t internalNow = getCurrentEpoch();
-        if (internalNow >= EPOCH64_APP_MIN && internalNow <= EPOCH64_APP_MAX) {
-            int64_t bsDelta = (int64_t)(browserEpoch - internalNow);
-            if (bsDelta < -473040000LL || bsDelta > 473040000LL) {
-                server.send(400, "application/json", "{\"success\":false,\"error\":\"Timestamp too far from current\"}"); 
-                return;
-            }
-        }
-    }
     syncInternalRTCFromBrowser(browserEpoch);    
     server.send(200, "application/json", "{\"success\":true}");
 }
@@ -5558,6 +4855,7 @@ void handleGetWiFi() {
     resp += "\"connected\":" + String(wifiConnected ? "true" : "false") + ",";
     resp += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
     resp += "\"rssi\":" + String(wifiConnected ? (int)WiFi.RSSI() : 0) + ",";
+    resp += "\"hasPassword\":" + String(strlen(sysConfig.sta_password) > 0 ? "true" : "false") + ",";
     resp += "\"stationEnabled\":" + String(wifiStationEnabled ? "true" : "false");    
     if (!wifiConnected && strlen(sysConfig.sta_ssid) > 0) {
         int status = (int)WiFi.status();
@@ -5571,71 +4869,91 @@ void handleSaveWiFi() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<384> doc;
     DeserializationError err = deserializeJson(doc, server.arg("plain"));
     if (err) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}"); return; }
-    const char* ssid = doc["ssid"];
-    const char* pw = doc["password"];
-    if (!ssid) {
+    if (!doc["ssid"].is<const char*>()) {
         server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID required\"}");
         return;
     }
-    char ssidTrimmed[32];
-    {
-        const char* s = ssid;
-        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-        const char* e = s + strlen(s);
-        while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
-        size_t n = (size_t)(e - s);
-        if (n > 31) n = 31;
-        memcpy(ssidTrimmed, s, n);
-        ssidTrimmed[n] = '\0';
-    }
-    ssid = ssidTrimmed;
-    if (strlen(ssid) == 0) {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID required\"}");
-        return;
-    }
-    if (ssid && strlen(ssid) > 0 && strlen(ssid) < 32) {
-        char oldSsid[32];
-        char oldPw[64];
-        strncpy(oldSsid, sysConfig.sta_ssid, 31); oldSsid[31] = '\0';
-        strncpy(oldPw, sysConfig.sta_password, 63); oldPw[63] = '\0';
-        bool ssidChanged = (strncmp(oldSsid, ssid, 32) != 0);
-        bool clearPassword = doc["clearPassword"] | false;
-        strncpy(sysConfig.sta_ssid, ssid, 31); 
-        sysConfig.sta_ssid[31] = '\0';
-        if (pw && strlen(pw) > 0) {
-            strncpy(sysConfig.sta_password, pw, 63);
-            sysConfig.sta_password[63] = '\0';
-        } else if (clearPassword) {
-            sysConfig.sta_password[0] = '\0';
-        } else if (ssidChanged) {
-            sysConfig.sta_password[0] = '\0';
-        }
-        bool saved = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-        bool savedRelay = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-        if (saved && savedRelay) { configDirty = false; lastConfigSave = millis(); }
-        if (!saved || !savedRelay) {
-            strncpy(sysConfig.sta_ssid, oldSsid, 31); sysConfig.sta_ssid[31] = '\0';
-            strncpy(sysConfig.sta_password, oldPw, 63); sysConfig.sta_password[63] = '\0';
-            server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed (flash rate limited or low heap)\"}");
+    const char* ssid = doc["ssid"].as<const char*>();
+    size_t ssidLen = strlen(ssid);
+    bool hasNonWs = false;
+    for (size_t i = 0; i < ssidLen; i++) {
+        char c = ssid[i];
+        if (c == '\r' || c == '\n') {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid SSID\"}");
             return;
         }
-        server.send(200, "application/json", "{\"success\":true}");
-        wifiConnected = false;
-        wifiReconnectAttempts = 0;
-        wifiGiveUpUntil = 0;
-        reconnectCountThisHour = 0;
-        persistentDisconnectTime = 0;
-        wcsState = WCS_IDLE;
-        if (wifiStationEnabled) {
-            pendingWiFiReconnect = true;
-            pendingWiFiReconnectAt = millis();
+        if (c != ' ' && c != '\t') hasNonWs = true;
+    }
+    if (ssidLen == 0 || !hasNonWs) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID required\"}");
+        return;
+    }
+    if (ssidLen >= sizeof(sysConfig.sta_ssid)) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID too long (max 31 bytes)\"}");
+        return;
+    }
+    bool clearPw = (doc.containsKey("clearPassword") && doc["clearPassword"].is<bool>() && doc["clearPassword"].as<bool>());
+    if (doc.containsKey("clearPassword") && !doc["clearPassword"].is<bool>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid clearPassword\"}");
+        return;
+    }
+    const char* pw = nullptr;
+    if (doc.containsKey("password") && !doc["password"].isNull()) {
+        if (!doc["password"].is<const char*>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid password\"}");
+            return;
         }
-    } else {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID too long\"}");
+        pw = doc["password"].as<const char*>();
+        size_t pwLen = strlen(pw);
+        if (!clearPw && pwLen > 0 && (pwLen < 8 || pwLen >= sizeof(sysConfig.sta_password))) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Password must be 8-63 bytes or blank\"}");
+            return;
+        }
+    }
+    char oldSsid[32];
+    char oldPw[64];
+    memcpy(oldSsid, sysConfig.sta_ssid, sizeof(oldSsid));
+    memcpy(oldPw, sysConfig.sta_password, sizeof(oldPw));
+    strlcpy(sysConfig.sta_ssid, ssid, sizeof(sysConfig.sta_ssid));
+    if (clearPw) {
+        sysConfig.sta_password[0] = '\0';
+    } else if (pw && strlen(pw) > 0) {
+        strlcpy(sysConfig.sta_password, pw, sizeof(sysConfig.sta_password));
+    }
+    bool saved = saveSysConfigAtomic();
+    if (!saved) {
+        memcpy(sysConfig.sta_ssid, oldSsid, sizeof(oldSsid));
+        memcpy(sysConfig.sta_password, oldPw, sizeof(oldPw));
+        server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed (flash rate limited or low heap)\"}");
+        return;
+    }
+    sysConfigDirty = false;
+    configDirty = relayConfigDirty;
+    lastConfigSave = millis();
+    server.send(200, "application/json", "{\"success\":true}");
+    if (mqttClient.connected()) mqttTransport.stop();
+    if (MDNS.isRunning()) MDNS.end();
+    mdnsStarted = false;
+    wifiConnected = false;
+    wifiReconnectAttempts = 0;
+    wifiGiveUpUntil = 0;
+    reconnectCountThisHour = 0;
+    persistentDisconnectTime = 0;
+    networkHealingInProgress = false;
+    whState = WH_IDLE;
+    pendingWiFiBegin = false;
+    wcsState = WCS_IDLE;
+    if (wifiStationEnabled) {
+        pendingWiFiReconnect = true;
+        pendingWiFiReconnectAt = millis();
     }
 }
 void handleWiFiScanStart() {
@@ -5644,28 +4962,18 @@ void handleWiFiScanStart() {
         return;
     }    
     if (wcsState != WCS_IDLE) { server.send(409, "application/json", "{\"scanning\":false}"); return; }
+    if (scanInProgress && scanStartTime > 0 && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
+        scanInProgress = false;
+        scanResultCount = -1;
+    }
     if (!scanInProgress) {
-        int scanStatus = WiFi.scanComplete();
-        if (scanStatus == -1) {
-            if (scanStartTime != 0 && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
-                ++mqttWiFiScanGeneration;
-                WiFi.scanDelete();
-                scanResultCount = -1;
-            } else {
-                server.send(409, "application/json", "{\"scanning\":true}");
-                return;
-            }
+        if (!wifiStationEnabled && WiFi.getMode() == WIFI_AP) {
+            scanEnabledStaTemp = true;
         }
-        if (scanStatus >= 0) WiFi.scanDelete();
         scanInProgress = true;
         scanResultCount = -1;
         scanStartTime = millis();
-        uint16_t scanGeneration = ++mqttWiFiScanGeneration;
-        WiFi.scanNetworksAsync([scanGeneration](int n) {
-            if (mqttWiFiScanGeneration != scanGeneration) return;
-            scanResultCount = n;
-            scanInProgress = false;
-        }, false);
+        WiFi.scanNetworksAsync([](int n) { scanResultCount = n; scanInProgress = false; }, false);
     }
     server.send(202, "application/json", "{\"scanning\":true}");
 }
@@ -5674,26 +4982,39 @@ void handleWiFiScanResults() {
         server.send(429, "application/json", "{\"error\":\"Too many requests\"}");
         return;
     }    
-    if (scanInProgress && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
-        int scanStatus = WiFi.scanComplete();
-        ++mqttWiFiScanGeneration;
+    if (scanInProgress && scanStartTime > 0 && elapsedSince(scanStartTime) > SCAN_TIMEOUT_MS) {
         scanInProgress = false;
-        scanResultCount = scanStatus >= 0 ? scanStatus : -1;
+        scanResultCount = -1;
+        WiFi.scanDelete();
+        if (scanEnabledStaTemp && !wifiStationEnabled) {
+            WiFi.mode(WIFI_AP);
+            scanEnabledStaTemp = false;
+        }
     }
     if (scanInProgress) { server.send(200, "application/json", "{\"scanning\":true}"); return; }
-    if (scanResultCount < 0) { server.send(200, "application/json", "{\"scanning\":false,\"networks\":[]}"); return; }
-    DynamicJsonDocument doc(2048);
+    if (scanResultCount < 0) {
+        if (scanEnabledStaTemp && !wifiStationEnabled) {
+            WiFi.mode(WIFI_AP);
+            scanEnabledStaTemp = false;
+        }
+        server.send(200, "application/json", "{\"scanning\":false,\"networks\":[]}");
+        return;
+    }
+    DynamicJsonDocument doc(2560);
     doc["scanning"] = false;
     JsonArray nets = doc.createNestedArray("networks");
     for (int i = 0; i < scanResultCount && i < 20; i++) {
         JsonObject n = nets.createNestedObject();
-        n["ssid"] = WiFi.SSID(i);
-        n["rssi"] = WiFi.RSSI(i);
-        n["enc"] = (WiFi.encryptionType(i) != ENC_TYPE_NONE);
+        uint8_t idx = (uint8_t)i;
+        n["ssid"] = WiFi.SSID(idx);
+        n["rssi"] = WiFi.RSSI(idx);
+        n["enc"] = (WiFi.encryptionType(idx) != ENC_TYPE_NONE);
     }
-    if (!mqttScanPublishPending) {
-        WiFi.scanDelete();
-        scanResultCount = -1;
+    WiFi.scanDelete();
+    scanResultCount = -1;
+    if (scanEnabledStaTemp && !wifiStationEnabled) {
+        WiFi.mode(WIFI_AP);
+        scanEnabledStaTemp = false;
     }
     String resp; 
     serializeJson(doc, resp);
@@ -5704,6 +5025,10 @@ void handleWiFiToggle() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false}");
+        return;
+    }
     if (!server.hasArg("plain")) {
         bool willEnable = !wifiStationEnabled;
         if (willEnable) {
@@ -5711,6 +5036,9 @@ void handleWiFiToggle() {
             server.send(200, "application/json", 
                 "{\"success\":true,\"enabled\":true}");
         } else {
+            wifiStationEnabled = false;
+            sysConfig.wifi_station_enabled = false;
+            markSysConfigDirty();
             server.send(200, "application/json", 
                 "{\"success\":true,\"enabled\":false}");
             pendingStationDisable = true;
@@ -5723,16 +5051,19 @@ void handleWiFiToggle() {
         server.send(400, "application/json", "{\"success\":false}");
         return;
     }    
-    if (!doc.containsKey("enable")) {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing enable field\"}");
+    if (!doc.containsKey("enable") || !doc["enable"].is<bool>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"enable must be boolean\"}");
         return;
     }
-    bool enable = doc["enable"] | false;    
+    bool enable = doc["enable"].as<bool>();    
     if (enable) {
         enableWiFiStation();
         server.send(200, "application/json", 
             "{\"success\":true,\"enabled\":true}");
     } else {
+        wifiStationEnabled = false;
+        sysConfig.wifi_station_enabled = false;
+        markSysConfigDirty();
         server.send(200, "application/json", 
             "{\"success\":true,\"enabled\":false}");
         pendingStationDisable = true;
@@ -5763,47 +5094,109 @@ void handleSaveNTP() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     StaticJsonDocument<256> doc;
     if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    const char* srv = doc["ntpServer"];
+    if (!doc["ntpServer"].is<const char*>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"NTP server required\"}");
+        return;
+    }
+    const char* srv = doc["ntpServer"].as<const char*>();
     bool srvValid = false;
     if (srv && strlen(srv) > 0 && strlen(srv) < 48) {
-        srvValid = false;
-        for (const char* p = srv; *p; ++p) { if (*p != ' ') { srvValid = true; break; } }
+        for (const char* p = srv; *p; ++p) {
+            if ((uint8_t)*p < 0x20U || (uint8_t)*p == 0x7FU) { srvValid = false; break; }
+            if (*p != ' ') srvValid = true;
+        }
     }
-    if (srvValid) {
-        char oldSrv[48];
-        long oldGmt = sysConfig.gmt_offset;
-        int oldDst = sysConfig.daylight_offset;
-        strncpy(oldSrv, sysConfig.ntp_server, 47); oldSrv[47] = '\0';
-        strncpy(sysConfig.ntp_server, srv, 47); 
-        sysConfig.ntp_server[47] = '\0';
-        long gmt = doc["gmtOffset"] | sysConfig.gmt_offset;
-        if (gmt < -43200L || gmt > 50400L) gmt = sysConfig.gmt_offset;
-        int dst = doc["daylightOffset"] | sysConfig.daylight_offset;
-        if (dst < -7200 || dst > 7200) dst = sysConfig.daylight_offset;
-        sysConfig.gmt_offset = gmt;
-        sysConfig.daylight_offset = dst;
-        if (!saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig))) {
-            strncpy(sysConfig.ntp_server, oldSrv, 47); sysConfig.ntp_server[47] = '\0';
+    if (!srvValid) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid NTP server\"}");
+        return;
+    }
+    long gmt = sysConfig.gmt_offset;
+    if (doc.containsKey("gmtOffset")) {
+        if (!doc["gmtOffset"].is<long>() && !doc["gmtOffset"].is<int>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid GMT offset\"}");
+            return;
+        }
+        gmt = doc["gmtOffset"].as<long>();
+        if (gmt < -43200L || gmt > 50400L) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"GMT offset out of range\"}");
+            return;
+        }
+    }
+    int dst = sysConfig.daylight_offset;
+    if (doc.containsKey("daylightOffset")) {
+        if (!doc["daylightOffset"].is<long>() && !doc["daylightOffset"].is<int>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid DST offset\"}");
+            return;
+        }
+        long dstL = doc["daylightOffset"].as<long>();
+        if (dstL < -7200L || dstL > 7200L) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"DST offset out of range\"}");
+            return;
+        }
+        dst = (int)dstL;
+    }
+    bool updateSyncHours = false;
+    uint8_t newSyncHours = extConfig.ntp_sync_hours;
+    if (doc.containsKey("syncHours")) {
+        if (!doc["syncHours"].is<long>() && !doc["syncHours"].is<int>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid sync interval\"}");
+            return;
+        }
+        long h = doc["syncHours"].as<long>();
+        if (h < 1L || h > 24L) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Sync interval must be 1-24 hours\"}");
+            return;
+        }
+        newSyncHours = (uint8_t)h;
+        updateSyncHours = true;
+    }
+    char oldSrv[48];
+    long oldGmt = sysConfig.gmt_offset;
+    int oldDst = sysConfig.daylight_offset;
+    uint8_t oldSyncHours = extConfig.ntp_sync_hours;
+    memcpy(oldSrv, sysConfig.ntp_server, sizeof(oldSrv));
+    strlcpy(sysConfig.ntp_server, srv, sizeof(sysConfig.ntp_server));
+    sysConfig.gmt_offset = gmt;
+    sysConfig.daylight_offset = dst;
+    if (!saveSysConfigAtomic()) {
+        memcpy(sysConfig.ntp_server, oldSrv, sizeof(oldSrv));
+        sysConfig.gmt_offset = oldGmt;
+        sysConfig.daylight_offset = oldDst;
+        server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
+        return;
+    }
+    if (updateSyncHours) {
+        extConfig.ntp_sync_hours = newSyncHours;
+        if (!saveExtConfig()) {
+            memcpy(sysConfig.ntp_server, oldSrv, sizeof(oldSrv));
             sysConfig.gmt_offset = oldGmt;
             sysConfig.daylight_offset = oldDst;
+            extConfig.ntp_sync_hours = oldSyncHours;
+            String cfgBak = String(CONFIG_FILE) + ".bak";
+            if (LittleFS.exists(cfgBak)) {
+                LittleFS.remove(CONFIG_FILE);
+                LittleFS.rename(cfgBak, CONFIG_FILE);
+            }
             server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
             return;
         }
-        if (wifiConnected) {
-            timeClient.setPoolServerName(sysConfig.ntp_server);
-            timeClient.setTimeOffset(0); 
-        }
-        if (doc.containsKey("syncHours") && !doc["syncHours"].isNull()) {
-            long h = doc["syncHours"] | 1L;
-            if (h >= 1 && h <= 24) { extConfig.ntp_sync_hours = (uint8_t)h; saveExtConfig(); }
-        }
-        server.send(200, "application/json", "{\"success\":true}");
-    } else {
-        server.send(400, "application/json", "{\"success\":false}");
     }
+    sysConfigDirty = false;
+    configDirty = relayConfigDirty;
+    lastConfigSave = millis();
+    ntpServerIndex = 0;
+    ntpFailCount = 0;
+    pendingNtpJumpEpoch = 0;
+    timeClient.setPoolServerName(sysConfig.ntp_server);
+    timeClient.setTimeOffset(0);
+    server.send(200, "application/json", "{\"success\":true}");
 }
 void handleSyncNTP() {
     if (!checkApiRateLimit()) {
@@ -5841,54 +5234,108 @@ void handleSaveAP() {
         server.send(429, "application/json", "{\"success\":false,\"error\":\"Too many requests\"}");
         return;
     }    
-    if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing body\"}"); return; }
-    StaticJsonDocument<256> doc;
-    if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}"); return; }
-    const char* ssid = doc["ap_ssid"];
-    const char* pw = doc["ap_password"];
-    if (pw && strlen(pw) > 0 && strlen(pw) < 8) {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"AP password must be 8-31 chars or empty\"}");
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
         return;
     }
-    if (ssid && strlen(ssid) > 0 && strlen(ssid) < 32) {
-        char oldSsid[32], oldPw[32];
-        uint8_t oldCh = extConfig.ap_channel;
-        uint8_t oldHidden = extConfig.ap_hidden;
-        strncpy(oldSsid, sysConfig.ap_ssid, 31); oldSsid[31] = '\0';
-        strncpy(oldPw, sysConfig.ap_password, 31); oldPw[31] = '\0';
-        bool clearApPw = doc["clearPassword"] | false;
-        strncpy(sysConfig.ap_ssid, ssid, 31); 
-        sysConfig.ap_ssid[31] = '\0';
-        if (pw && strlen(pw) > 0) {
-            strncpy(sysConfig.ap_password, pw, 31);
-            sysConfig.ap_password[31] = '\0';
-        } else if (clearApPw) {
-            sysConfig.ap_password[0] = '\0';
-        }
-        if (doc.containsKey("ap_channel")) { uint8_t ch = doc["ap_channel"]; if (ch >= 1 && ch <= 13) extConfig.ap_channel = ch; }
-        if (doc.containsKey("ap_hidden")) { extConfig.ap_hidden = doc["ap_hidden"] ? 1 : 0; }
-        bool okCfg = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-        bool okExt = okCfg && saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
-        if (!okCfg || !okExt) {
-            strncpy(sysConfig.ap_ssid, oldSsid, 31); sysConfig.ap_ssid[31] = '\0';
-            strncpy(sysConfig.ap_password, oldPw, 31); sysConfig.ap_password[31] = '\0';
-            extConfig.ap_channel = oldCh;
-            extConfig.ap_hidden = oldHidden;
-            server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
+    if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing body\"}"); return; }
+    StaticJsonDocument<384> doc;
+    if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}"); return; }
+    if (!doc["ap_ssid"].is<const char*>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"AP SSID must be 1-31 bytes\"}");
+        return;
+    }
+    const char* ssid = doc["ap_ssid"].as<const char*>();
+    size_t ssidLen = strlen(ssid);
+    if (ssidLen == 0 || ssidLen >= sizeof(sysConfig.ap_ssid)) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"AP SSID must be 1-31 bytes\"}");
+        return;
+    }
+    if (doc.containsKey("clearPassword") && !doc["clearPassword"].is<bool>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid clearPassword\"}");
+        return;
+    }
+    bool clearPw = (doc.containsKey("clearPassword") && doc["clearPassword"].as<bool>());
+    const char* pw = nullptr;
+    if (doc.containsKey("ap_password") && !doc["ap_password"].isNull()) {
+        if (!doc["ap_password"].is<const char*>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid AP password\"}");
             return;
         }
-        server.send(200, "application/json", "{\"success\":true}");
-        pendingAPRestart = true;
-        pendingAPRestartAt = millis();
-    } else {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"AP SSID must be 1-31 characters\"}");
+        pw = doc["ap_password"].as<const char*>();
+        size_t pwLen = strlen(pw);
+        if (!clearPw && pwLen > 0 && (pwLen < 8 || pwLen >= sizeof(sysConfig.ap_password))) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"AP password must be 8-31 bytes or empty\"}");
+            return;
+        }
     }
+    uint8_t newCh = extConfig.ap_channel;
+    if (doc.containsKey("ap_channel")) {
+        if (!doc["ap_channel"].is<int>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"AP channel must be 1-13\"}");
+            return;
+        }
+        int ch = doc["ap_channel"].as<int>();
+        if (ch < 1 || ch > 13) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"AP channel must be 1-13\"}");
+            return;
+        }
+        newCh = (uint8_t)ch;
+    }
+    uint8_t newHidden = extConfig.ap_hidden;
+    if (doc.containsKey("ap_hidden")) {
+        if (!doc["ap_hidden"].is<bool>()) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid ap_hidden\"}");
+            return;
+        }
+        newHidden = doc["ap_hidden"].as<bool>() ? 1 : 0;
+    }
+    char oldSsid[32], oldPw[32];
+    uint8_t oldCh = extConfig.ap_channel;
+    uint8_t oldHidden = extConfig.ap_hidden;
+    memcpy(oldSsid, sysConfig.ap_ssid, sizeof(oldSsid));
+    memcpy(oldPw, sysConfig.ap_password, sizeof(oldPw));
+    strlcpy(sysConfig.ap_ssid, ssid, sizeof(sysConfig.ap_ssid));
+    if (clearPw) {
+        sysConfig.ap_password[0] = '\0';
+    } else if (pw && strlen(pw) > 0) {
+        strlcpy(sysConfig.ap_password, pw, sizeof(sysConfig.ap_password));
+    }
+    extConfig.ap_channel = newCh;
+    extConfig.ap_hidden = newHidden;
+    bool okCfg = saveSysConfigAtomic();
+    bool okExt = okCfg && saveToFileAtomic(EXTCONFIG_FILE, &extConfig, sizeof(ExtConfig));
+    if (!okCfg || !okExt) {
+        memcpy(sysConfig.ap_ssid, oldSsid, sizeof(oldSsid));
+        memcpy(sysConfig.ap_password, oldPw, sizeof(oldPw));
+        extConfig.ap_channel = oldCh;
+        extConfig.ap_hidden = oldHidden;
+        if (okCfg && !okExt) {
+            String cfgBak = String(CONFIG_FILE) + ".bak";
+            if (LittleFS.exists(cfgBak)) {
+                LittleFS.remove(CONFIG_FILE);
+                LittleFS.rename(cfgBak, CONFIG_FILE);
+            }
+        }
+        server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
+        return;
+    }
+    sysConfigDirty = false;
+    configDirty = relayConfigDirty;
+    lastConfigSave = millis();
+    server.send(200, "application/json", "{\"success\":true}");
+    pendingAPRestart = true;
+    pendingAPRestartAt = millis();
 }
 void handleGetSystem() {
     if (!checkApiRateLimit()) {
         server.send(429, "application/json", "{\"error\":\"Too many requests\"}");
         return;
     }    
+    if (ESP.getFreeHeap() < 4096) {
+        server.send(503, "application/json", "{\"error\":\"Low memory, retry shortly\"}");
+        return;
+    }
     String safeHost, safeNtp, safeSsid;
     appendJsonEscaped(safeHost, sysConfig.hostname);
     appendJsonEscaped(safeNtp, sysConfig.ntp_server);
@@ -5909,33 +5356,48 @@ void handleGetSystem() {
                       lastDS3231SyncEpoch > 0 || lastBrowserSyncEpoch > 0);
     bool ntpFresh = false;
     if (ntpSynced) {
-        unsigned long oldestAge = 0xFFFFFFFFUL;
-        if (lastNTPSync > 0) {
-            unsigned long a = elapsedSince(lastNTPSync);
+        uint64_t now64 = getUptimeMs64();
+        uint64_t oldestAge = UINT64_MAX;
+        if (lastNTPSyncUptime64 > 0 && lastNTPSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastNTPSyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (lastBrowserSyncMs > 0) {
-            unsigned long a = elapsedSince(lastBrowserSyncMs);
+        if (lastBrowserSyncUptime64 > 0 && lastBrowserSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastBrowserSyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (lastDS3231Sync > 0) {
-            unsigned long a = elapsedSince(lastDS3231Sync);
+        if (lastDS3231SyncUptime64 > 0 && lastDS3231SyncUptime64 <= now64) {
+            uint64_t a = now64 - lastDS3231SyncUptime64;
             if (a < oldestAge) oldestAge = a;
         }
-        if (oldestAge < 172800000UL) ntpFresh = true;
+        if (oldestAge < 172800000ULL) ntpFresh = true;
     }
     resp += "\"ntpSynced\":" + String(ntpFresh ? "true" : "false") + ",";
     resp += "\"ntpServer\":\"" + safeNtp + "\",";
     unsigned long syncAge = 0;
-    if (lastNTPSync > 0) syncAge = elapsedSince(lastNTPSync) / 1000UL;
-    else if (lastBrowserSyncMs > 0) syncAge = elapsedSince(lastBrowserSyncMs) / 1000UL;
-    else if (lastDS3231Sync > 0) syncAge = elapsedSince(lastDS3231Sync) / 1000UL;
-    resp += "\"ntpSyncAge\":" + String(ntpSynced ? (int)syncAge : -1) + ",";
+    {
+        uint64_t now64 = getUptimeMs64();
+        uint64_t oldest = UINT64_MAX;
+        if (lastNTPSyncUptime64 > 0 && lastNTPSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastNTPSyncUptime64;
+            if (a < oldest) oldest = a;
+        }
+        if (lastBrowserSyncUptime64 > 0 && lastBrowserSyncUptime64 <= now64) {
+            uint64_t a = now64 - lastBrowserSyncUptime64;
+            if (a < oldest) oldest = a;
+        }
+        if (lastDS3231SyncUptime64 > 0 && lastDS3231SyncUptime64 <= now64) {
+            uint64_t a = now64 - lastDS3231SyncUptime64;
+            if (a < oldest) oldest = a;
+        }
+        if (oldest != UINT64_MAX) syncAge = (unsigned long)(oldest / 1000ULL);
+    }
+    resp += "\"ntpSyncAge\":" + (ntpSynced ? String(syncAge) : String("-1")) + ",";
     resp += "\"wifiConnected\":" + String(wifiConnected ? "true" : "false") + ",";
     resp += "\"wifiStationEnabled\":" + String(wifiStationEnabled ? "true" : "false") + ",";
     resp += "\"wifiSSID\":\"" + safeSsid + "\",";
     resp += "\"rssi\":" + String(wifiConnected ? (int)WiFi.RSSI() : 0) + ",";
-    resp += "\"mdnsHostname\":\"" + String(sysConfig.hostname) + ".local\",";
+    resp += "\"mdnsHostname\":\"" + safeHost + ".local\",";
     resp += "\"version\":" + String(EEPROM_VERSION) + ",";
     resp += "\"ds3231Present\":" + String(ds3231Present ? "true" : "false") + ",";
     if (ds3231Present) {
@@ -5961,48 +5423,63 @@ void handleSaveSystem() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
     if (!server.hasArg("plain")) { server.send(400, "application/json", "{\"success\":false}"); return; }
     StaticJsonDocument<128> doc;
     if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "application/json", "{\"success\":false}"); return; }
-    const char* h = doc["hostname"];
-    if (h && strlen(h) > 0 && strlen(h) < 32) {
-        char oldHost[32];
-        strncpy(oldHost, sysConfig.hostname, 31); oldHost[31] = '\0';
-        strncpy(sysConfig.hostname, h, 31); 
-        sysConfig.hostname[31] = '\0';
-        for (char* p = sysConfig.hostname; *p; ++p) {
-            if (*p >= 'A' && *p <= 'Z') {
-                *p = (char)(*p - 'A' + 'a');
-            } else if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-')) {
-                *p = '-';
-            }
-        }
-        if (sysConfig.hostname[0] == '\0') strcpy(sysConfig.hostname, "esp8266relay");
-        if (!saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig))) {
-            strncpy(sysConfig.hostname, oldHost, 31); sysConfig.hostname[31] = '\0';
-            server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
+    if (!doc["hostname"].is<const char*>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid hostname\"}");
+        return;
+    }
+    const char* h = doc["hostname"].as<const char*>();
+    size_t hlen = strlen(h);
+    if (hlen == 0 || hlen >= sizeof(sysConfig.hostname)) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Hostname must be 1-31 chars\"}");
+        return;
+    }
+    char clean[32];
+    for (size_t i = 0; i < hlen; i++) {
+        char c = h[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid hostname characters\"}");
             return;
         }
-        server.send(200, "application/json", "{\"success\":true}");
-        if (wifiConnected && wifiStationEnabled) startMDNS();
-    } else {
-        server.send(400, "application/json", "{\"success\":false}");
+        clean[i] = c;
     }
+    clean[hlen] = '\0';
+    if (clean[0] == '-' || clean[hlen - 1] == '-') {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Hostname cannot start or end with hyphen\"}");
+        return;
+    }
+    char oldHost[32];
+    memcpy(oldHost, sysConfig.hostname, sizeof(oldHost));
+    strlcpy(sysConfig.hostname, clean, sizeof(sysConfig.hostname));
+    if (!saveSysConfigAtomic()) {
+        memcpy(sysConfig.hostname, oldHost, sizeof(oldHost));
+        server.send(500, "application/json", "{\"success\":false,\"error\":\"Save failed\"}");
+        return;
+    }
+    sysConfigDirty = false;
+    configDirty = relayConfigDirty;
+    lastConfigSave = millis();
+    server.send(200, "application/json", "{\"success\":true}");
+    if (wifiConnected && wifiStationEnabled) startMDNS();
 }
 void handleGetPins() {
     if (!checkApiRateLimit()) {
         server.send(429, "application/json", "{\"error\":\"Too many requests\"}");
         return;
     }    
-    if (ESP.getFreeHeap() < MIN_HEAP_FOR_FULL_RESPONSE) {
-        server.send(503, "application/json", "{\"error\":\"Low memory, retry shortly\"}");
-        return;
-    }
+    int safeNum = (numRelays > MAX_RELAYS) ? MAX_RELAYS : numRelays;
     DynamicJsonDocument doc(4096);
-    doc["numRelays"] = numRelays;
+    doc["numRelays"] = safeNum;
     doc["globalActiveLow"] = relayActiveLow;    
     JsonArray relays = doc.createNestedArray("relays");
-    for (int i = 0; i < numRelays; i++) {
+    for (int i = 0; i < safeNum; i++) {
         JsonObject r = relays.createNestedObject();
         r["name"] = relayConfigs[i].name;
         r["pin"] = relayConfigs[i].pin;
@@ -6017,6 +5494,10 @@ void handleSavePins() {
         server.send(429, "application/json", "{\"success\":false,\"error\":\"Too many requests\"}");
         return;
     }    
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
     if (!server.hasArg("plain")) { 
         server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing body\"}"); 
         return; 
@@ -6026,8 +5507,14 @@ void handleSavePins() {
         server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}"); 
         return; 
     }    
-    int newNumRelays = doc["numRelays"];
-    bool newGlobalActiveLow = doc["globalActiveLow"];    
+    if (!doc["numRelays"].is<int>()) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid number of relays\"}");
+        return;
+    }
+    int newNumRelays = doc["numRelays"].as<int>();
+    bool newGlobalActiveLow = doc.containsKey("globalActiveLow")
+        ? (doc["globalActiveLow"].is<bool>() ? doc["globalActiveLow"].as<bool>() : relayActiveLow)
+        : relayActiveLow;    
     if (newNumRelays < 1 || newNumRelays > MAX_RELAYS) {
         server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid number of relays\"}"); 
         return;
@@ -6083,29 +5570,57 @@ void handleSavePins() {
             }
         }
     }
-    pinConfig.numRelays = newNumRelays;
+    pinConfig.numRelays = (uint8_t)newNumRelays;
     pinConfig.globalActiveLow = newGlobalActiveLow;
-    numRelays = newNumRelays;
+    numRelays = (uint8_t)newNumRelays;
     relayActiveLow = newGlobalActiveLow;    
+    int oldSafeNum = (oldNumRelays > MAX_RELAYS) ? MAX_RELAYS : oldNumRelays;
     int idx = 0;
     for (JsonObject r : relays) {
         if (idx >= MAX_RELAYS) break;
-        relayConfigs[idx].pin = r["pin"];
+        uint8_t targetPin = (uint8_t)(r["pin"].as<int>());
+        int matched = -1;
+        for (int oi = 0; oi < oldSafeNum; oi++) {
+            if (oldRelays[oi].pin == targetPin) {
+                matched = oi;
+                break;
+            }
+        }
+        memset(&relayConfigs[idx], 0, sizeof(RelayConfig));
+        if (matched >= 0) {
+            relayConfigs[idx] = oldRelays[matched];
+        } else {
+            for (int s = 0; s < 8; s++) {
+                relayConfigs[idx].schedule.days[s] = 0x7F;
+                relayConfigs[idx].schedule.monthDays[s] = 0;
+                relayConfigs[idx].schedule.monthMask[s] = 0;
+                relayConfigs[idx].schedule.enabled[s] = false;
+            }
+        }
+        relayConfigs[idx].pin = targetPin;
         relayConfigs[idx].activeLow = r.containsKey("activeLow")
-            ? (bool)r["activeLow"]
+            ? (r["activeLow"].is<bool>() ? r["activeLow"].as<bool>() : pinConfig.globalActiveLow)
             : pinConfig.globalActiveLow;
         {
-            const char* nm = r["name"] | (const char*)nullptr;
-            if (nm) {
-                copyNameUtf8Safe(relayConfigs[idx].name, sizeof(relayConfigs[idx].name), nm);
-            }
-            if (relayConfigs[idx].name[0] == '\0') {
-                snprintf(relayConfigs[idx].name, sizeof(relayConfigs[idx].name),
-                         "Relay %d", idx + 1);
+            const char* nm = (r.containsKey("name") && r["name"].is<const char*>()) ? r["name"].as<const char*>() : nullptr;
+            char cleanName[16];
+            if (nm && sanitizeRelayName(nm, cleanName)) {
+                memcpy(relayConfigs[idx].name, cleanName, sizeof(cleanName));
+            } else if (!sanitizeRelayName(relayConfigs[idx].name, cleanName)) {
+                char nbuf[24];
+                snprintf(nbuf, sizeof(nbuf), "Relay %d", idx + 1);
+                strlcpy(relayConfigs[idx].name, nbuf, sizeof(relayConfigs[idx].name));
+            } else {
+                memcpy(relayConfigs[idx].name, cleanName, sizeof(cleanName));
             }
         }
         idx++;
     }    
+    for (int j = idx; j < MAX_RELAYS; j++) {
+        memset(&relayConfigs[j], 0, sizeof(RelayConfig));
+        relayConfigs[j].pin = 0xFF;
+        relayConfigs[j].activeLow = true;
+    }
     bool pinSaved = saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
     bool relaySaved = pinSaved && saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
     if (!pinSaved || !relaySaved) {
@@ -6113,19 +5628,26 @@ void handleSavePins() {
         numRelays = oldNumRelays;
         relayActiveLow = oldRelayActiveLow;
         memcpy(relayConfigs, oldRelays, sizeof(RelayConfig) * MAX_RELAYS);
-        if (pinSaved && !relaySaved) {
-            saveToFileAtomic(PINS_FILE, &oldPinConfig, sizeof(PinConfig));
-        }
         free(oldRelays);
+        if (pinSaved && !relaySaved) {
+            String pinBak = String(PINS_FILE) + ".bak";
+            if (LittleFS.exists(pinBak)) {
+                LittleFS.remove(PINS_FILE);
+                LittleFS.rename(pinBak, PINS_FILE);
+            }
+        }
         updateRelayPins();
-        markConfigDirty();
+        processRelaySchedules();
         server.send(500, "application/json", "{\"success\":false,\"error\":\"Flash save failed\"}");
         return;
     }
     free(oldRelays);
-    configDirty = false;
+    relayConfigDirty = false;
+    configDirty = sysConfigDirty;
     lastConfigSave = millis();
     updateRelayPins();
+    processRelaySchedules();
+    mqttForceStatus = true;
     server.send(200, "application/json", "{\"success\":true}");
 }
 void handleResetPins() {
@@ -6133,29 +5655,23 @@ void handleResetPins() {
         server.send(429, "application/json", "{\"success\":false,\"error\":\"Too many requests\"}");
         return;
     }    
-    if (ESP.getFreeHeap() < 4608) {
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false,\"error\":\"Reset in progress\"}");
+        return;
+    }
+    if (ESP.getFreeHeap() < CRITICAL_HEAP_THRESHOLD) {
         server.send(503, "application/json", "{\"success\":false,\"error\":\"Low memory, retry shortly\"}");
         return;
     }
-    char (*preservedNames)[16] = (char (*)[16])malloc(MAX_RELAYS * 16);
-    TimerSchedule *preservedSchedules = (TimerSchedule*)malloc(MAX_RELAYS * sizeof(TimerSchedule));
-    bool *preservedManualOverride = (bool*)malloc(MAX_RELAYS * sizeof(bool));
-    bool *preservedManualState = (bool*)malloc(MAX_RELAYS * sizeof(bool));
-    if (!preservedNames || !preservedSchedules || !preservedManualOverride || !preservedManualState) {
-        free(preservedNames);
-        free(preservedSchedules);
-        free(preservedManualOverride);
-        free(preservedManualState);
+    RelayConfig *oldRelays = (RelayConfig*)malloc(sizeof(RelayConfig) * MAX_RELAYS);
+    PinConfig oldPinConfig = pinConfig;
+    uint8_t   oldNumRelays = numRelays;
+    bool      oldRelayActiveLow = relayActiveLow;
+    if (!oldRelays) {
         server.send(503, "application/json", "{\"success\":false,\"error\":\"Low memory\"}");
         return;
     }
-    for (int i = 0; i < MAX_RELAYS; i++) {
-        strncpy(preservedNames[i], relayConfigs[i].name, 15);
-        preservedNames[i][15] = '\0';
-        preservedSchedules[i] = relayConfigs[i].schedule;
-        preservedManualOverride[i] = relayConfigs[i].manualOverride;
-        preservedManualState[i] = relayConfigs[i].manualState;
-    }    
+    memcpy(oldRelays, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
     {
         static const uint8_t VP[] = {16, 14, 12, 13, 3, 1};
         for (int i = 0; i < MAX_RELAYS; i++) {
@@ -6163,79 +5679,88 @@ void handleResetPins() {
             bool valid = false;
             for (uint8_t k = 0; k < 6; k++) { if (VP[k] == p) { valid = true; break; } }
             if (valid) {
-                pinMode(p, OUTPUT);
                 digitalWrite(p, relayConfigs[i].activeLow ? HIGH : LOW);
+                pinMode(p, OUTPUT);
             }
         }
     }
-    RelayConfig* rollbackRelays = (RelayConfig*)malloc(sizeof(RelayConfig) * MAX_RELAYS);
-    if (!rollbackRelays) {
-        free(preservedNames);
-        free(preservedSchedules);
-        free(preservedManualOverride);
-        free(preservedManualState);
-        server.send(503, "application/json", "{\"success\":false,\"error\":\"Low memory\"}");
-        return;
-    }
-    memcpy(rollbackRelays, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-    PinConfig rollbackPinCfg = pinConfig;
-    uint8_t   rollbackNumRelays = numRelays;
-    bool      rollbackRelayActiveLow = relayActiveLow;
     uint8_t defaultPins[] = {16, 14, 12, 13, 3, 1};  
+    int oldSafeNum = (oldNumRelays > MAX_RELAYS) ? MAX_RELAYS : oldNumRelays;
     pinConfig.numRelays = 6;  
     pinConfig.globalActiveLow = true;
     numRelays = 6;  
     relayActiveLow = true;
     for (int i = 0; i < 6; i++) {  
+        memset(&relayConfigs[i], 0, sizeof(RelayConfig));
+        int matched = -1;
+        for (int oi = 0; oi < oldSafeNum; oi++) {
+            if (oldRelays[oi].pin == defaultPins[i]) { matched = oi; break; }
+        }
+        if (matched >= 0) {
+            relayConfigs[i] = oldRelays[matched];
+        } else {
+            for (int s = 0; s < 8; s++) {
+                relayConfigs[i].schedule.days[s] = 0x7F;
+                relayConfigs[i].schedule.monthDays[s] = 0;
+                relayConfigs[i].schedule.monthMask[s] = 0;
+                relayConfigs[i].schedule.enabled[s] = false;
+            }
+            char nbuf[24];
+            snprintf(nbuf, sizeof(nbuf), "Relay %d", i + 1);
+            strlcpy(relayConfigs[i].name, nbuf, sizeof(relayConfigs[i].name));
+        }
         relayConfigs[i].pin = defaultPins[i];
         relayConfigs[i].activeLow = true;
-        strncpy(relayConfigs[i].name, preservedNames[i], 15);
-        relayConfigs[i].name[15] = '\0';
-        relayConfigs[i].schedule = preservedSchedules[i];
-        relayConfigs[i].manualOverride = preservedManualOverride[i];
-        relayConfigs[i].manualState = preservedManualState[i];
+        char cleanName[16];
+        if (sanitizeRelayName(relayConfigs[i].name, cleanName)) {
+            memcpy(relayConfigs[i].name, cleanName, sizeof(cleanName));
+        } else {
+            char nbuf[24];
+            snprintf(nbuf, sizeof(nbuf), "Relay %d", i + 1);
+            strlcpy(relayConfigs[i].name, nbuf, sizeof(relayConfigs[i].name));
+        }
     }
-        for (int i = 6; i < MAX_RELAYS; i++) {  
+    for (int i = 6; i < MAX_RELAYS; i++) {  
         memset(&relayConfigs[i], 0, sizeof(RelayConfig));
         relayConfigs[i].activeLow = true;
         relayConfigs[i].pin = 0xFF;
     }    
     bool pinSaved = saveToFileAtomic(PINS_FILE, &pinConfig, sizeof(PinConfig));
-    bool cfgSaved = pinSaved && saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
+    bool cfgSaved = pinSaved && saveSysConfigAtomic();
     bool relaySaved = cfgSaved && saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
     if (!pinSaved || !cfgSaved || !relaySaved) {
-        memcpy(relayConfigs, rollbackRelays, sizeof(RelayConfig) * MAX_RELAYS);
-        pinConfig = rollbackPinCfg;
-        numRelays = rollbackNumRelays;
-        relayActiveLow = rollbackRelayActiveLow;
-        {
-            static const uint8_t VP[] = {16, 14, 12, 13, 3, 1};
-            for (uint8_t k = 0; k < 6; k++) {
-                pinMode(VP[k], OUTPUT);
-                digitalWrite(VP[k], HIGH);
+        pinConfig = oldPinConfig;
+        numRelays = oldNumRelays;
+        relayActiveLow = oldRelayActiveLow;
+        memcpy(relayConfigs, oldRelays, sizeof(RelayConfig) * MAX_RELAYS);
+        free(oldRelays);
+        if (pinSaved) {
+            String pinBak = String(PINS_FILE) + ".bak";
+            if (LittleFS.exists(pinBak)) {
+                LittleFS.remove(PINS_FILE);
+                LittleFS.rename(pinBak, PINS_FILE);
+            }
+        }
+        if (cfgSaved) {
+            String cfgBak = String(CONFIG_FILE) + ".bak";
+            if (LittleFS.exists(cfgBak)) {
+                LittleFS.remove(CONFIG_FILE);
+                LittleFS.rename(cfgBak, CONFIG_FILE);
             }
         }
         updateRelayPins();
-        if (pinSaved && !relaySaved) {
-            saveToFileAtomic(PINS_FILE, &rollbackPinCfg, sizeof(PinConfig));
-        }
-        free(rollbackRelays);
-        free(preservedNames);
-        free(preservedSchedules);
-        free(preservedManualOverride);
-        free(preservedManualState);
-        markConfigDirty();
+        processRelaySchedules();
         server.send(500, "application/json", "{\"success\":false,\"error\":\"Flash save failed\"}");
         return;
     }
+    free(oldRelays);
     updateRelayPins();
-    free(rollbackRelays);
-    free(preservedNames);
-    free(preservedSchedules);
-    free(preservedManualOverride);
-    free(preservedManualState);
+    processRelaySchedules();
+    sysConfigDirty = false;
+    relayConfigDirty = false;
     configDirty = false;
     lastConfigSave = millis();
+    mqttForceStatus = true;
     server.send(200, "application/json", "{\"success\":true,\"message\":\"GPIO pins reset to default\"}");
 }
 void handleReset() {
@@ -6243,11 +5768,19 @@ void handleReset() {
         server.send(429, "application/json", "{\"success\":false}");
         return;
     }
-    if (configDirty && ESP.getFreeHeap() >= MIN_HEAP_FOR_SAVE && checkFlashWriteRate()) {
-        bool rtcSaved = saveToFileAtomic(CONFIG_FILE, &sysConfig, sizeof(SystemConfig));
-        bool relaySaved = saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS);
-        if (rtcSaved && relaySaved) {
-            configDirty = false;
+    if (factoryResetInProgress || frState != FR_IDLE) {
+        server.send(503, "application/json", "{\"success\":false}");
+        return;
+    }
+    if (configDirty && ESP.getFreeHeap() >= MIN_HEAP_FOR_SAVE) {
+        if (sysConfigDirty && saveSysConfigAtomic()) {
+            sysConfigDirty = false;
+        }
+        if (relayConfigDirty && saveToFileAtomic(RELAY_FILE, relayConfigs, sizeof(RelayConfig) * MAX_RELAYS)) {
+            relayConfigDirty = false;
+        }
+        configDirty = (sysConfigDirty || relayConfigDirty);
+        if (!configDirty) {
             lastConfigSave = millis();
         }
     }
