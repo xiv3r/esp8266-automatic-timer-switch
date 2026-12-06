@@ -23,6 +23,7 @@
 //  64-bit epoch helpers
 // =============================================================================
 struct MqttSettings; 
+struct SystemConfig;
 typedef int64_t epoch64_t;
 static const epoch64_t EPOCH64_MIN_VALID = 1000000000LL;
 static const epoch64_t EPOCH64_APP_MIN   = 1577836800LL;
